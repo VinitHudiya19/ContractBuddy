@@ -50,21 +50,17 @@ async def upload_document(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentPublic:
-    # Check mime type
     mime = file.content_type
     if mime not in _ALLOWED:
         raise UnsupportedFileTypeError("We only support PDF or DOCX files.")
 
-    # Generate filename and path
     ext = ".pdf" if _ALLOWED[mime] is FileType.pdf else ".docx"
     file_id = uuidlib.uuid4()
     sys_name = f"{file_id}{ext}"
     path = upload_dir() / sys_name
 
-    # Write file to disk checking size limits
     size = await save_upload(file, path)
 
-    # Save metadata to database
     repo = DocumentRepository(db)
     document = await repo.create(
         user_id=user.id,
@@ -74,7 +70,6 @@ async def upload_document(
     )
     await db.commit()
 
-    # Ingest document chunks in background
     background.add_task(ingest_document, document.id, path)
     return DocumentPublic.model_validate(document)
 

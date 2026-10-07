@@ -9,12 +9,10 @@ from pathlib import Path
 from app.core.exceptions import UnsupportedFileTypeError
 from app.models.enums import FileType
 
-# Average paragraphs per page for word files
-_DOCX_PARAS_PER_PAGE = 40
+_DOCX_PARAS_PER_PAGE = 40  # heuristic: ~40 paragraphs per printed page
 
 
 def parse_document(path: Path, file_type: FileType) -> tuple[list[tuple[int, str]], int]:
-    # Route parsing based on file type
     if file_type is FileType.pdf:
         return _parse_pdf(path)
     if file_type is FileType.docx:
@@ -41,7 +39,7 @@ def _parse_docx(path: Path) -> tuple[list[tuple[int, str]], int]:
     document = docx.Document(str(path))
     paragraphs = [p.text for p in document.paragraphs if p.text and p.text.strip()]
     
-    # Also extract table text so we don't miss data
+    # Flatten table rows into text stream to preserve tabular provisions
     for table in document.tables:
         for row in table.rows:
             cells = " | ".join(c.text.strip() for c in row.cells if c.text.strip())

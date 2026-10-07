@@ -23,12 +23,10 @@ class Chunk:
 
 
 def _approx_tokens(words: int) -> int:
-    # Quick word count to token estimate
     return max(1, round(words / _WORDS_PER_TOKEN))
 
 
 def _clean(text: str) -> str:
-    # Clean up weird spacing and bad characters
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
@@ -46,7 +44,6 @@ def chunk_pages(
     words_per_chunk = max(20, int(chunk_tokens * _WORDS_PER_TOKEN))
     overlap_words = min(int(overlap_tokens * _WORDS_PER_TOKEN), words_per_chunk // 2)
 
-    # Convert all pages into a single list of words, tracking pages
     words: list[str] = []
     word_pages: list[int | None] = []
     for page_number, raw in pages:
@@ -67,7 +64,7 @@ def chunk_pages(
         window = words[start : start + words_per_chunk]
         if not window:
             break
-        # Don't create a chunk if it's just repeating overlapping words
+        # Avoid creating trailing chunks composed entirely of overlap tokens
         if start > 0 and len(window) <= overlap_words:
             break
         content = " ".join(window)

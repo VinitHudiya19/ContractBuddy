@@ -44,8 +44,11 @@ desktop.ini
 *.bak
 *.tmp
 
-# ---- Agent / editor config ----
-.claude/
+# ---- Editor / IDE config ----
+.idea/
+.vscode/
+*.swp
+*.swo
 
 # ---- Local database ----
 # Also covers sidecars and hand-made backups (contractbuddy.db.bak), which hold

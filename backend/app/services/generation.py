@@ -36,7 +36,6 @@ class Citation:
 
 
 def build_context(chunks: list[RetrievedChunk]) -> tuple[str, list[Citation]]:
-    # Format chunks as context text for prompt, and create citation metadata objects
     citations: list[Citation] = []
     blocks: list[str] = []
     by_doc: dict[str, list[RetrievedChunk]] = {}
@@ -69,7 +68,6 @@ def build_messages(
     context: str,
     history: list[tuple[str, str]] | None = None,
 ) -> list[LLMMessage]:
-    # Combine system prompt, past conversations, context chunks and the question
     messages = [LLMMessage(role="system", content=SYSTEM_PROMPT)]
     for role, content in (history or [])[-6:]:  # last 3 exchanges
         messages.append(LLMMessage(role=role, content=content))
@@ -91,7 +89,6 @@ _MARKER_RE = re.compile(r"[\[【]\s*S(\d+)\s*[\]】]")
 
 
 def used_citations(answer: str, citations: list[Citation]) -> list[Citation]:
-    # Extract [S1] style markers from answer text to filter out unused citations
     used_numbers = {int(m) for m in _MARKER_RE.findall(answer)}
     if not used_numbers:
         return citations

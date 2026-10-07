@@ -53,21 +53,17 @@ async def ingest_document(document_id: UUID, file_path: str) -> None:
         try:
             await set_live_status(document_id, "processing")
 
-            # 1. Parse → page-level text.
             pages, page_count = parse_document(Path(file_path), document.file_type)
             if not pages:
                 raise ValueError("No extractable text found in the document.")
 
-            # 2. Chunk (~500 tokens, 50 overlap), page-aware.
             chunks = chunk_pages(pages)
             if not chunks:
                 raise ValueError("Document produced no usable chunks.")
 
-            # 3. Persist chunk rows. content_tsv (the lexical leg) is a
-            #    generated column on Postgres, so it populates itself from
-            #    `content`. Commit immediately: embedding below is slow network
-            #    /CPU work, and holding a write transaction open across it locks
-            #    the database for every concurrent request (SQLite especially).
+            # Persist chunks early. content_tsv is generated on Postgres;
+            # committing here releases the write lock before starting heavy
+            # embedding computation and vector upserts.
             chunk_rows: list[DocumentChunk] = []
             for c in chunks:
                 row = DocumentChunk(
@@ -82,9 +78,8 @@ async def ingest_document(document_id: UUID, file_path: str) -> None:
                 chunk_rows.append(row)
             await session.commit()
 
-            # 4. Embed in batches + 5. upsert vectors with tenant payload.
-            #    Snapshot the fields we need so no lazy load re-opens a
-            #    transaction while we are talking to the model and to Qdrant.
+            # Snapshot points in memory to avoid holding lazy-loaded ORM state
+            # across asynchronous model inference and Qdrant network calls.
             points = [
                 {
                     "id": str(row.qdrant_point_id),

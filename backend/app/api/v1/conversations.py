@@ -135,13 +135,11 @@ async def ask(
     if conversation is None or conversation.user_id != user.id:
         raise ConversationNotFoundError()
 
-    # Save user message
     await repo.add_message(
         conversation=conversation, role=MessageRole.user, content=body.question
     )
     await db.commit()
 
-    # Retrieve context chunks
     scope = list(conversation.document_scope) if conversation.document_scope else None
     chunks, _ = await retrieve(
         db, user_id=user.id, query=body.question, document_scope=scope

@@ -34,9 +34,10 @@
 .gitignore
 .gitattributes
 .github/
-.claude/
 .idea/
 .vscode/
+*.swp
+*.swo
 **/.DS_Store
 
 # ---- Frontend tooling (UI is static files, nothing to build) ----
