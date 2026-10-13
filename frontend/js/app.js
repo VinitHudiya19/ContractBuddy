@@ -80,7 +80,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         out = out.replace(/^\s*[-*]\s+(.*)$/gm, '<li>$1</li>');
         out = out.replace(/(<li>[\s\S]*<\/li>)/, '<ul>$1</ul>');
         // Match both [S1] and 【S1】, models use either.
-        out = out.replace(/[[【]\s*S(\d+)\s*[\]】]/g, '<span class="citation-ref">[S$1]</span>');
+        out = out.replace(/[[【]\s*S(\d+)\s*[\]】]/g, '<span class="citation-ref" data-marker="S$1"><i class="fa-regular fa-file-lines"></i> S$1</span>');
         out = out.replace(/\n{2,}/g, '<br><br>').replace(/\n/g, '<br>');
         // The line-break pass above also puts <br> between list items, which
         // is invalid inside a <ul>. Strip those out.
@@ -197,17 +197,58 @@ document.addEventListener('DOMContentLoaded', async function () {
         });
     }
 
+    // html for empty chat state with starter questions
+    function getEmptyChatHtml() {
+        return '<div class="chat-empty" id="chat-empty-state">' +
+            '<div class="empty-icon-wrap"><i class="fa-solid fa-file-shield"></i></div>' +
+            '<h3>Contract Q&amp;A Assistant</h3>' +
+            '<p>Upload your agreements in PDF or DOCX format to ask questions with exact, page-level citations.</p>' +
+            '<div class="starter-prompts">' +
+            '<div class="starter-prompt-label">Common questions to ask:</div>' +
+            '<div class="starter-grid">' +
+            '<button class="starter-card" data-prompt="What are the termination and notice requirements?">' +
+            '<i class="fa-regular fa-clock"></i><span>Termination &amp; notice periods</span></button>' +
+            '<button class="starter-card" data-prompt="Summarize payment schedules, invoices, and penalty fees.">' +
+            '<i class="fa-regular fa-credit-card"></i><span>Payment terms &amp; invoicing</span></button>' +
+            '<button class="starter-card" data-prompt="What are the limitation of liability and indemnity clauses?">' +
+            '<i class="fa-solid fa-shield-halved"></i><span>Liability caps &amp; indemnity</span></button>' +
+            '<button class="starter-card" data-prompt="List all contracting parties, effective dates, and governing law.">' +
+            '<i class="fa-regular fa-building"></i><span>Parties &amp; governing law</span></button>' +
+            '</div></div></div>';
+    }
+
+    // click starter cards to auto-fill the question
+    function bindStarterCards() {
+        document.querySelectorAll('.starter-card').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+                var prompt = btn.getAttribute('data-prompt');
+                if (!prompt) return;
+                if (!activeConvoId) {
+                    try {
+                        var convo = await api.createConversation('New conversation', null);
+                        await loadConversations();
+                        await selectConversation(convo.id);
+                    } catch (err) {
+                        toast(err.message || 'Could not start conversation', 'error');
+                        return;
+                    }
+                }
+                chatTextarea.value = prompt;
+                chatTextarea.disabled = false;
+                btnSend.disabled = false;
+                chatTextarea.focus();
+            });
+        });
+    }
+
+    // clear the chat pane back to empty
     function resetChatPane() {
         activeConvoId = null;
         activeConvoScope = null;
         convoTitle.textContent = 'Select or start a chat';
         convoScopeInfo.textContent = 'Searching all documents';
-        chatContainer.innerHTML =
-            '<div class="chat-empty" id="chat-empty-state">' +
-            '<i class="fa-regular fa-comments"></i>' +
-            '<h3>Welcome to Contract Buddy</h3>' +
-            '<p>Upload a PDF or DOCX, then ask questions about it. ' +
-            'Every answer cites the page it came from.</p></div>';
+        chatContainer.innerHTML = getEmptyChatHtml();
+        bindStarterCards();
         chatTextarea.disabled = true;
         btnSend.disabled = true;
     }
@@ -254,10 +295,8 @@ document.addEventListener('DOMContentLoaded', async function () {
 
     function renderMessages(messages) {
         if (messages.length === 0) {
-            chatContainer.innerHTML =
-                '<div class="chat-empty" id="chat-empty-state">' +
-                '<i class="fa-regular fa-comments"></i><h3>Ask your first question</h3>' +
-                '<p>Try “What are the payment terms?” or “When can this be terminated?”</p></div>';
+            chatContainer.innerHTML = getEmptyChatHtml();
+            bindStarterCards();
             return;
         }
         chatContainer.innerHTML = '';
@@ -295,7 +334,7 @@ document.addEventListener('DOMContentLoaded', async function () {
 
         wrapper.innerHTML =
             '<div class="message-avatar"><i class="' +
-            (role === 'user' ? 'fa-regular fa-user' : 'fa-solid fa-robot') +
+            (role === 'user' ? 'fa-regular fa-user' : 'fa-solid fa-file-shield') +
             '"></i></div>' +
             '<div class="message-body">' +
             '<div class="message-bubble">' + renderAnswer(content) + '</div>' +
@@ -325,7 +364,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         var pending = document.createElement('div');
         pending.className = 'message assistant';
         pending.innerHTML =
-            '<div class="message-avatar"><i class="fa-solid fa-robot"></i></div>' +
+            '<div class="message-avatar"><i class="fa-solid fa-file-shield"></i></div>' +
             '<div class="message-body"><div class="message-bubble">' +
             '<div class="streaming-indicator"><span></span><span></span><span></span></div>' +
             '</div></div>';
@@ -391,10 +430,19 @@ document.addEventListener('DOMContentLoaded', async function () {
         chatTextarea.style.height = Math.min(chatTextarea.scrollHeight, 180) + 'px';
     });
 
-    // ---- citations drawer ----
-
+    // open citations drawer on chip or inline citation click
     chatContainer.addEventListener('click', function (e) {
         var chip = e.target.closest('.citation-chip');
+        var ref = e.target.closest('.citation-ref');
+
+        if (ref && !chip) {
+            var marker = ref.getAttribute('data-marker') || ref.textContent.replace(/[^\w]/g, '');
+            var parentMsg = ref.closest('.message');
+            if (parentMsg) {
+                chip = parentMsg.querySelector('.citation-chip[data-marker="' + marker + '"]');
+            }
+        }
+
         if (!chip) return;
 
         citationsDrawerBody.innerHTML =
@@ -408,7 +456,7 @@ document.addEventListener('DOMContentLoaded', async function () {
             escapeHtml(chip.dataset.snippet) + '</blockquote>' +
             '</div>' +
             '<button class="btn btn-secondary btn-block" id="btn-drawer-summarize">' +
-            '<i class="fa-solid fa-wand-magic-sparkles"></i> Summarize this document</button>';
+            '<i class="fa-solid fa-bolt"></i> Summarize this document</button>';
 
         el('btn-drawer-summarize').addEventListener('click', function () {
             citationsDrawer.classList.remove('open');
@@ -566,7 +614,7 @@ document.addEventListener('DOMContentLoaded', async function () {
                 '<span class="doc-status-badge ' + doc.status + '">' + doc.status + '</span>' +
                 '<button class="doc-btn btn-summarize" title="Summarize"' +
                 (doc.status !== 'ready' ? ' disabled' : '') +
-                '><i class="fa-solid fa-wand-magic-sparkles"></i></button>' +
+                '><i class="fa-solid fa-list-check"></i></button>' +
                 '<button class="doc-btn delete" title="Delete">' +
                 '<i class="fa-regular fa-trash-can"></i></button></div>';
 
