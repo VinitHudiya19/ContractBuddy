@@ -7,6 +7,7 @@ import enum
 
 
 class DocumentStatus(str, enum.Enum):
+    queued = "queued"
     processing = "processing"
     ready = "ready"
     failed = "failed"

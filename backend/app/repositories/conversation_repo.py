@@ -1,13 +1,16 @@
 """
 Database repository for conversations and messages.
 """
+
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.exceptions import ConversationNotFoundError
 from app.models.conversation import Conversation, Message
 from app.models.enums import MessageRole
 
@@ -16,8 +19,15 @@ class ConversationRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def get_by_id(self, conversation_id: UUID) -> Conversation | None:
-        return await self.session.get(Conversation, conversation_id)
+    async def require_owned(self, conversation_id: UUID, user_id: UUID) -> Conversation:
+        conversation = await self.session.scalar(
+            select(Conversation).where(
+                Conversation.id == conversation_id, Conversation.user_id == user_id
+            )
+        )
+        if conversation is None:
+            raise ConversationNotFoundError()
+        return conversation
 
     async def list_for_user(
         self, user_id: UUID, *, limit: int, offset: int = 0
@@ -49,47 +59,43 @@ class ConversationRepository:
         await self.session.flush()
         return conversation
 
-    async def delete(self, conversation: Conversation) -> None:
-        await self.session.delete(conversation)
-        await self.session.flush()
-
     async def get_messages(self, conversation_id: UUID) -> list[Message]:
         result = await self.session.execute(
             select(Message)
             .where(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at)
+            .order_by(
+                Message.created_at,
+                case((Message.role == MessageRole.user, 0), else_=1),
+                Message.id,
+            )
         )
         return list(result.scalars().all())
 
-    async def add_message(
+    async def add_exchange(
         self,
         *,
         conversation: Conversation,
-        role: MessageRole,
-        content: str,
-        citations: list[dict] | None = None,
+        question: str,
+        answer: str,
+        citations: list[dict],
     ) -> Message:
+        asked_at = datetime.now(UTC)
+        question_message = Message(
+            conversation_id=conversation.id,
+            role=MessageRole.user,
+            content=question,
+            created_at=asked_at,
+        )
         message = Message(
             conversation_id=conversation.id,
-            role=role,
-            content=content,
+            role=MessageRole.assistant,
+            content=answer,
             citations=citations,
+            created_at=asked_at + timedelta(microseconds=1),
         )
-        self.session.add(message)
-        if role is MessageRole.user and conversation.title == "New conversation":
-            conversation.title = content[:80] + ("..." if len(content) > 80 else "")
-        conversation.updated_at = func.now()
+        self.session.add_all([question_message, message])
+        if conversation.title == "New conversation":
+            conversation.title = question[:80] + ("..." if len(question) > 80 else "")
+        conversation.updated_at = message.created_at
         await self.session.flush()
         return message
-
-    async def recent_history(
-        self, conversation_id: UUID, limit: int = 6
-    ) -> list[tuple[str, str]]:
-        result = await self.session.execute(
-            select(Message)
-            .where(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at.desc())
-            .limit(limit)
-        )
-        messages = list(result.scalars().all())
-        return [(msg.role.value, msg.content) for msg in reversed(messages)]

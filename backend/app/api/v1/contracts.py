@@ -6,17 +6,21 @@ clauses, risk/health scores), list them, and re-run the analysis on demand.
 Every query is scoped to the calling user. A contract id from another account
 returns 404, not someone else's data.
 """
+
 from __future__ import annotations
 
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from anyio import to_thread
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.core.config import settings
 from app.core.exceptions import (
+    DocumentNotFoundError,
     NotFoundError,
     UnsupportedFileTypeError,
     ValidationError,
@@ -26,11 +30,22 @@ from app.db.session import get_db
 from app.dependencies.auth import get_current_user
 from app.dependencies.rate_limit import ai_rate_limit
 from app.models.contract import Contract, ContractVersion
+from app.models.document import Document
+from app.models.enums import FileType
 from app.models.user import User
 from app.repositories.contract_repo import ContractRepository
+from app.repositories.document_repo import DocumentRepository
 from app.schemas.contract import ContractResponse
 from app.services.contract_analysis import analyze_contract
-from app.services.uploads import save_upload
+from app.services.parsing import parse_document
+from app.services.uploads import (
+    check_storage_quota,
+    display_filename,
+    lock_account_storage,
+    original_path,
+    save_upload,
+    store_document,
+)
 
 logger = get_logger(__name__)
 
@@ -46,33 +61,19 @@ def _contract_dir() -> Path:
 
 
 def extract_text(path: Path) -> str:
-    """Best-effort plain text for analysis. Returns '' if nothing can be read."""
     suffix = path.suffix.lower()
     try:
-        if suffix == ".pdf":
-            import fitz
-
-            with fitz.open(path) as doc:
-                return "\n".join(page.get_text() for page in doc)
-        if suffix == ".docx":
-            import docx
-
-            document = docx.Document(str(path))
-            parts = [p.text for p in document.paragraphs if p.text.strip()]
-            for table in document.tables:
-                for row in table.rows:
-                    cells = " | ".join(c.text.strip() for c in row.cells if c.text.strip())
-                    if cells:
-                        parts.append(cells)
-            return "\n".join(parts)
-        if suffix in (".txt", ".md"):
-            return path.read_text(encoding="utf-8", errors="ignore")
-    except Exception as exc:
-        logger.warning(
-            "contract text extraction failed",
-            extra={"file": path.name, "error": f"{type(exc).__name__}: {exc}"},
-        )
-    return ""
+        if suffix in {".pdf", ".docx"}:
+            blocks, _ = parse_document(path, FileType(suffix[1:]))
+            return "\n".join(block.text for block in blocks)
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError as exc:
+        raise NotFoundError("The original contract file is unavailable.") from exc
+    except UnicodeError as exc:
+        raise ValidationError("Text contracts must use UTF-8.") from exc
+    if "\x00" in text or not text.strip():
+        raise ValidationError("The contract file has no readable text.")
+    return text
 
 
 @router.post(
@@ -89,36 +90,61 @@ def extract_text(path: Path) -> str:
     dependencies=[Depends(ai_rate_limit)],
 )
 async def create_contract(
-    title: str = Form(...),
+    title: str = Form(..., max_length=200),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> ContractResponse:
     """Store a contract file and run structured analysis over its text."""
-    if not title.strip():
+    title = title.strip()
+    if not title:
         raise ValidationError("Contract title is required.")
 
-    suffix = Path(file.filename or "").suffix.lower()
+    filename = display_filename(file.filename or "")
+    suffix = Path(filename).suffix.lower()
     if suffix not in _SUPPORTED:
         raise UnsupportedFileTypeError(
             f"Supported contract formats: {', '.join(sorted(_SUPPORTED))}."
         )
 
-    path = _contract_dir() / f"{uuid4()}{suffix}"
-    await save_upload(file, path)
+    document_id = None
+    size = 0
+    owns_file = suffix in {".txt", ".md"}
+    if owns_file:
+        path = _contract_dir() / f"{uuid4()}{suffix}"
+    else:
+        document, _ = await store_document(db, user.id, file)
+        document_id = document.id
+        path = original_path(document.id, document.file_type)
 
-    text = extract_text(path)
-    analysis = await analyze_contract(title, text)
+    try:
+        if owns_file:
+            size = await save_upload(file, path)
+            await check_storage_quota(db, user.id, size)
+            await db.commit()
+        text = await to_thread.run_sync(extract_text, path)
+        analysis = await analyze_contract(title, text)
 
-    repo = ContractRepository(db)
-    contract = await repo.create_contract(
-        title=title.strip(),
-        filename=file.filename or path.name,
-        organization_id=user.id,
-        **analysis,
-    )
-    await repo.add_version(contract, str(path))
-    await db.commit()
+        await lock_account_storage(db, user.id)
+        if document_id is None:
+            await check_storage_quota(db, user.id, size)
+        elif await db.scalar(
+            select(Document.id).where(Document.id == document_id, Document.user_id == user.id)
+        ) is None:
+            raise DocumentNotFoundError()
+        contract = ContractRepository(db).create_contract(
+            title=title,
+            filename=filename[:255],
+            organization_id=user.id,
+            file_path=str(path),
+            document_id=document_id,
+            analysis=analysis,
+        )
+        await db.commit()
+    except BaseException:
+        if owns_file:
+            path.unlink(missing_ok=True)
+        raise
     await db.refresh(contract)
 
     logger.info(
@@ -135,6 +161,8 @@ async def create_contract(
 @router.get("", response_model=list[ContractResponse])
 @router.get("/", response_model=list[ContractResponse], include_in_schema=False)
 async def list_contracts(
+    limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> list[ContractResponse]:
@@ -142,7 +170,9 @@ async def list_contracts(
     result = await db.execute(
         select(Contract)
         .where(Contract.organization_id == user.id)
-        .order_by(Contract.created_at.desc())
+        .order_by(Contract.created_at.desc(), Contract.id.desc())
+        .limit(limit)
+        .offset(offset)
     )
     return [ContractResponse.model_validate(c) for c in result.scalars().all()]
 
@@ -165,27 +195,22 @@ async def delete_contract(
 ) -> None:
     contract = await _get_owned(db, contract_id, user)
 
-    # Remove the stored files too, so deletion is not just a database row.
-    versions = (
-        (
-            await db.execute(
-                select(ContractVersion).where(ContractVersion.contract_id == contract.id)
-            )
+    paths = await db.scalars(
+        select(ContractVersion.file_path).where(
+            ContractVersion.contract_id == contract.id, ContractVersion.document_id.is_(None)
         )
-        .scalars()
-        .all()
     )
-    for version in versions:
+    await db.delete(contract)
+    await db.commit()
+
+    for path in paths:
         try:
-            Path(version.file_path).unlink(missing_ok=True)
+            Path(path).unlink(missing_ok=True)
         except OSError as exc:
             logger.warning(
                 "could not delete contract file",
-                extra={"path": version.file_path, "error": str(exc)},
+                extra={"contract_id": str(contract.id), "error_type": type(exc).__name__},
             )
-
-    await db.delete(contract)
-    await db.commit()
 
 
 @router.post(
@@ -204,27 +229,21 @@ async def reanalyze_contract(
     """
     contract = await _get_owned(db, contract_id, user)
 
-    version = (
-        (
-            await db.execute(
-                select(ContractVersion)
-                .where(ContractVersion.contract_id == contract.id)
-                .order_by(ContractVersion.created_at.desc())
-                .limit(1)
-            )
-        )
-        .scalars()
-        .first()
+    version = await db.scalar(
+        select(ContractVersion)
+        .where(ContractVersion.contract_id == contract.id)
+        .order_by(ContractVersion.created_at.desc())
+        .limit(1)
     )
-
-    text = ""
-    if version and Path(version.file_path).exists():
-        text = extract_text(Path(version.file_path))
-    else:
-        logger.warning(
-            "stored contract file missing, analysing from title only",
-            extra={"contract_id": str(contract.id)},
-        )
+    if version is None:
+        raise NotFoundError("The original contract file is unavailable.")
+    path = Path(version.file_path)
+    if version.document_id is not None:
+        document = await DocumentRepository(db).get_owned(version.document_id, user.id)
+        if document is None:
+            raise NotFoundError("The original contract file is unavailable.")
+        path = original_path(document.id, document.file_type)
+    text = await to_thread.run_sync(extract_text, path)
 
     analysis = await analyze_contract(contract.title, text)
     repo = ContractRepository(db)
@@ -233,12 +252,9 @@ async def reanalyze_contract(
 
 
 async def _get_owned(db: AsyncSession, contract_id: UUID, user: User) -> Contract:
-    result = await db.execute(
-        select(Contract).where(
-            Contract.id == contract_id, Contract.organization_id == user.id
-        )
+    contract = await db.scalar(
+        select(Contract).where(Contract.id == contract_id, Contract.organization_id == user.id)
     )
-    contract = result.scalars().first()
     if contract is None:
         raise NotFoundError("Contract not found.")
     return contract

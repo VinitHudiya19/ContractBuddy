@@ -2,8 +2,7 @@
 Shared async Redis client.
 
 A single connection pool is created lazily and reused across the app. Redis
-backs four concerns from the spec: sliding-window rate limits, the JWT logout
-blacklist, live document-processing status, and metrics counters.
+backs rate limits and access-token revocation.
 """
 from __future__ import annotations
 
@@ -23,6 +22,8 @@ def get_redis() -> aioredis.Redis:
             encoding="utf-8",
             decode_responses=True,
             health_check_interval=30,
+            socket_connect_timeout=1,
+            socket_timeout=2,
         )
     return _redis
 

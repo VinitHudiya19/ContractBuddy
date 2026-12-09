@@ -1,36 +1,34 @@
-"""
-Hybrid retrieval: vector search plus keyword search.
+"""Fuse account-scoped keyword and vector results before optional reranking."""
 
-Both run at the same time, the two ranked lists are merged with Reciprocal Rank
-Fusion, and a cross-encoder reranks what comes out.
-
-The keyword side depends on the database. Postgres uses a tsvector GIN index;
-SQLite counts how many query terms each chunk contains. Both return a ranked
-list of chunk ids, so nothing after this point has to care which one ran.
-"""
 from __future__ import annotations
 
 import asyncio
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
+from math import log1p
 from uuid import UUID
 
-from sqlalchemy import bindparam, case, func, or_, select, text
+from sqlalchemy import ColumnElement, bindparam, case, func, or_, select, text
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.db.vector_store import get_vector_store
+from app.db.session import AsyncSessionLocal
+from app.db.vector_store import get_vector_store, index_signature
 from app.models.document import Document, DocumentChunk
 from app.models.enums import DocumentStatus
 from app.providers.factory import get_embedder
+from app.services.chunking import clause_references
 
 logger = get_logger(__name__)
 
 _RRF_K = 60
-_FUSED_LIMIT = 30
+_FUSED_LIMIT = 25
 _reranker = None
+_reranker_load = asyncio.Lock()
 
 # Very common words carry no signal in a LIKE-based lexical match and would
 # match nearly every chunk, so they are dropped before building the query.
@@ -39,7 +37,7 @@ _STOPWORDS = frozenset(
     this to was what when where which who why will with does do did can could should
     would about into over under between all any some my your our their""".split()
 )
-_WORD_RE = re.compile(r"[a-z0-9][a-z0-9\-_.']*")
+_WORD_RE = re.compile(r"[a-z]+(?:['-][a-z]+)*|\d+(?:[./:,-]\d+)*(?:\([a-z0-9]+\))*")
 
 
 @dataclass
@@ -49,63 +47,64 @@ class RetrievedChunk:
     filename: str
     page_number: int | None
     content: str
-    score: float = 0.0
-
-
-@dataclass
-class StageTimings:
-    vector_ms: float = 0.0
-    keyword_ms: float = 0.0
-    rerank_ms: float = 0.0
-    total_ms: float = 0.0
+    section: str | None = None
+    clause_number: str | None = None
+    page_breaks: list[list[int]] | None = None
 
 
 async def retrieve(
-    session: AsyncSession,
     *,
     user_id: UUID,
     query: str,
     document_scope: list[UUID] | None = None,
-) -> tuple[list[RetrievedChunk], StageTimings]:
-    started = time.perf_counter()
-    timings = StageTimings()
+) -> list[RetrievedChunk]:
+    references = clause_references(query)
+    async with AsyncSessionLocal() as session:
+        doc_stmt = select(Document.id, Document.filename, Document.index_signature).where(
+            Document.user_id == user_id, Document.status == DocumentStatus.ready
+        )
+        if document_scope is not None:
+            doc_stmt = doc_stmt.where(Document.id.in_(document_scope))
+        doc_rows = (await session.execute(doc_stmt)).all()
+        if not doc_rows:
+            return []
 
-    # Only ever search documents this user owns and that finished indexing.
-    doc_stmt = select(Document.id, Document.filename).where(
-        Document.user_id == user_id, Document.status == DocumentStatus.ready
-    )
-    if document_scope:
-        doc_stmt = doc_stmt.where(Document.id.in_(document_scope))
-    doc_rows = (await session.execute(doc_stmt)).all()
-    if not doc_rows:
-        timings.total_ms = round((time.perf_counter() - started) * 1000, 2)
-        return [], timings
+        filenames = {doc_id: filename for doc_id, filename, _ in doc_rows}
+        searchable_ids = list(filenames)
+        if references:
+            groups = await _clause_candidates(session, user_id, searchable_ids, references, query)
+            if not groups:
+                return []
+            ids = list(dict.fromkeys(chunk_id for group in groups for chunk_id in group))
+            candidates = await _hydrate(session, ids, filenames, user_id)
 
-    filenames = {str(doc_id): filename for doc_id, filename in doc_rows}
-    searchable_ids = [doc_id for doc_id, _ in doc_rows]
+    if references:
+        if len(references) == 1:
+            return await _rerank(query, candidates, settings.rerank_top_k)
+        ranked = await _rerank(query, candidates, len(candidates))
+        return _keep_clause_evidence(ranked, references, groups)
 
-    # The two legs are independent (only the keyword leg touches the session),
-    # so they run concurrently and the slower one sets the wall-clock cost.
-    (vector_ids, timings.vector_ms), (keyword_ids, timings.keyword_ms) = await asyncio.gather(
-        _vector_leg(query, user_id, searchable_ids),
-        _keyword_leg(session, query, user_id, searchable_ids),
+    signature = index_signature()
+    vector_scope = [doc_id for doc_id, _, indexed in doc_rows if indexed == signature]
+
+    (vector_ids, vector_ms), (keyword_ids, keyword_ms) = await asyncio.gather(
+        _vector_leg(query, user_id, vector_scope),
+        _keyword_leg(query, user_id, searchable_ids),
     )
 
     fused = _rrf_merge(vector_ids, keyword_ids)
     if not fused:
-        timings.total_ms = round((time.perf_counter() - started) * 1000, 2)
         logger.info(
             "retrieval found no candidates",
             extra={"vector_hits": len(vector_ids), "keyword_hits": len(keyword_ids)},
         )
-        return [], timings
+        return []
 
-    candidates = await _hydrate(session, fused, filenames)
+    async with AsyncSessionLocal() as session:
+        candidates = await _hydrate(session, fused, filenames, user_id)
 
-    t2 = time.perf_counter()
+    rerank_started = time.perf_counter()
     top = await _rerank(query, candidates, settings.rerank_top_k)
-    timings.rerank_ms = round((time.perf_counter() - t2) * 1000, 2)
-    timings.total_ms = round((time.perf_counter() - started) * 1000, 2)
 
     logger.info(
         "retrieval complete",
@@ -114,12 +113,12 @@ async def retrieve(
             "keyword_hits": len(keyword_ids),
             "candidates": len(candidates),
             "returned": len(top),
-            "vector_ms": timings.vector_ms,
-            "keyword_ms": timings.keyword_ms,
-            "rerank_ms": timings.rerank_ms,
+            "vector_ms": vector_ms,
+            "keyword_ms": keyword_ms,
+            "rerank_ms": round((time.perf_counter() - rerank_started) * 1000, 2),
         },
     )
-    return top, timings
+    return top
 
 
 async def _vector_leg(
@@ -130,22 +129,23 @@ async def _vector_leg(
     the request degrades to keyword-only rather than failing, but the failure is
     logged loudly so it is never silently mistaken for "no results".
     """
+    if not document_ids:
+        return [], 0.0
     t = time.perf_counter()
     try:
         embedder = get_embedder()
         vector = await embedder.embed_one(query)
-        hits = await get_vector_store().search(
+        ids = await get_vector_store().search(
             query_vector=vector,
             user_id=user_id,
             document_ids=document_ids,
             top_k=settings.vector_top_k,
         )
-        ids = [str(h["chunk_id"]) for h in hits if h.get("chunk_id")]
         return ids, round((time.perf_counter() - t) * 1000, 2)
     except Exception as exc:
         logger.warning(
             "vector leg unavailable, falling back to keyword-only retrieval",
-            extra={"error": f"{type(exc).__name__}: {exc}"},
+            extra={"error": type(exc).__name__},
         )
         return [], round((time.perf_counter() - t) * 1000, 2)
 
@@ -153,99 +153,166 @@ async def _vector_leg(
 def _query_terms(query: str) -> list[str]:
     """Lowercase content words from the query, longest first, capped at 12."""
     words = _WORD_RE.findall(query.lower())
-    terms = [w for w in words if len(w) > 2 and w not in _STOPWORDS]
+    terms = [w for w in words if (len(w) > 2 or w.isdigit()) and w not in _STOPWORDS]
     if not terms:  # a query made only of stopwords still deserves an attempt
         terms = [w for w in words if len(w) > 1]
-    seen: set[str] = set()
-    unique = [t for t in terms if not (t in seen or seen.add(t))]
+    unique = list(dict.fromkeys(terms))
     unique.sort(key=len, reverse=True)
     return unique[:12]
 
 
 async def _keyword_leg(
-    session: AsyncSession, query: str, user_id: UUID, document_ids: list[UUID]
+    query: str, user_id: UUID, document_ids: list[UUID]
 ) -> tuple[list[str], float]:
-    """Keyword leg: Postgres full-text search, or per-term matching on SQLite."""
+    """Rank an account-scoped lexical shortlist with BM25."""
     t = time.perf_counter()
-    dialect = session.bind.dialect.name if session.bind is not None else ""
+    terms = _query_terms(query)
+    if not terms:
+        return [], 0.0
+    dialect = ""
     try:
-        if dialect == "postgresql":
-            ids = await _keyword_postgres(session, query, user_id, document_ids)
-        else:
-            ids = await _keyword_generic(session, query, user_id, document_ids)
+        async with AsyncSessionLocal() as session:
+            dialect = session.get_bind().dialect.name
+            if dialect == "postgresql":
+                rows = await _keyword_postgres(session, terms, user_id, document_ids)
+            else:
+                rows = await _keyword_generic(session, terms, user_id, document_ids)
+        ids = _bm25_rank(rows, terms)[: settings.keyword_top_k]
     except Exception as exc:
         logger.error(
             "keyword leg failed",
-            extra={"dialect": dialect, "error": f"{type(exc).__name__}: {exc}"},
+            extra={"dialect": dialect, "error": type(exc).__name__},
         )
         ids = []
     return ids, round((time.perf_counter() - t) * 1000, 2)
 
 
 async def _keyword_postgres(
-    session: AsyncSession, query: str, user_id: UUID, document_ids: list[UUID]
-) -> list[str]:
+    session: AsyncSession, terms: list[str], user_id: UUID, document_ids: list[UUID]
+) -> list[tuple[str, str]]:
     """`content_tsv` is a generated column with a GIN index (see migrations)."""
     stmt = text(
         """
-        SELECT id::text AS chunk_id
+        SELECT id::text AS chunk_id, content
         FROM document_chunks
         WHERE user_id = :user_id
           AND document_id IN :doc_ids
-          AND content_tsv @@ plainto_tsquery('english', :query)
-        ORDER BY ts_rank(content_tsv, plainto_tsquery('english', :query)) DESC
-        LIMIT :top_k
+          AND content_tsv @@ to_tsquery('english', :query)
+        ORDER BY ts_rank(content_tsv, to_tsquery('english', :query)) DESC, id
+        LIMIT :candidate_limit
         """
-    ).bindparams(bindparam("doc_ids", expanding=True))
+    ).bindparams(
+        bindparam("user_id", type_=PG_UUID(as_uuid=True)),
+        bindparam("doc_ids", expanding=True, type_=PG_UUID(as_uuid=True)),
+    )
+    lexemes = re.findall(r"[a-z0-9]+", " ".join(terms))
     result = await session.execute(
         stmt,
         {
-            "user_id": str(user_id),
-            "doc_ids": [str(d) for d in document_ids],
-            "query": query,
-            "top_k": settings.keyword_top_k,
+            "user_id": user_id,
+            "doc_ids": document_ids,
+            "query": " | ".join(dict.fromkeys(lexemes)),
+            "candidate_limit": max(100, settings.keyword_top_k * 4),
         },
     )
-    return [row.chunk_id for row in result]
+    return [(row.chunk_id, row.content) for row in result]
 
 
 async def _keyword_generic(
-    session: AsyncSession, query: str, user_id: UUID, document_ids: list[UUID]
-) -> list[str]:
-    """
-    Portable lexical fallback (SQLite). Scores each chunk by how many distinct
-    query terms it contains, which approximates term-frequency ranking well
-    enough for demo-scale corpora without any extension or extra service.
-    """
-    terms = _query_terms(query)
-    if not terms:
-        return []
-
+    session: AsyncSession, terms: list[str], user_id: UUID, document_ids: list[UUID]
+) -> list[tuple[str, str]]:
     matches = [func.lower(DocumentChunk.content).like(f"%{term}%") for term in terms]
-    score_expr = case((matches[0], 1), else_=0)
+    score: ColumnElement[int] = case((matches[0], 1), else_=0)
     for match in matches[1:]:
-        score_expr = score_expr + case((match, 1), else_=0)
-    score = score_expr.label("match_score")
-
-    stmt = (
-        select(DocumentChunk.id, score)
+        score = score + case((match, 1), else_=0)
+    rows = await session.execute(
+        select(DocumentChunk.id, DocumentChunk.content)
         .where(
             DocumentChunk.user_id == user_id,
             DocumentChunk.document_id.in_(document_ids),
             or_(*matches),
         )
-        .order_by(score.desc())
-        .limit(settings.keyword_top_k)
+        .order_by(score.desc(), DocumentChunk.id)
+        .limit(max(100, settings.keyword_top_k * 4))
     )
-    result = await session.execute(stmt)
-    return [str(row[0]) for row in result]
+    return [(str(row.id), row.content) for row in rows]
+
+
+def _bm25_rank(rows: list[tuple[str, str]], terms: list[str]) -> list[str]:
+    if not rows:
+        return []
+    counts = [Counter(_WORD_RE.findall(content.lower())) for _, content in rows]
+    lengths = [sum(count.values()) for count in counts]
+    average = sum(lengths) / len(rows) or 1
+    idf = {}
+    for term in terms:
+        frequency = sum(term in count for count in counts)
+        idf[term] = log1p((len(rows) - frequency + 0.5) / (frequency + 0.5))
+
+    scores = []
+    for (chunk_id, _), count, length in zip(rows, counts, lengths, strict=True):
+        norm = 1.2 * (0.25 + 0.75 * length / average)
+        score = sum(idf[term] * 2.2 * count[term] / (count[term] + norm) for term in terms)
+        scores.append((chunk_id, score))
+    return [chunk_id for chunk_id, _ in sorted(scores, key=lambda item: item[1], reverse=True)]
+
+
+async def _clause_candidates(
+    session: AsyncSession,
+    user_id: UUID,
+    document_ids: list[UUID],
+    references: list[str],
+    question: str,
+) -> list[list[str]]:
+    groups = []
+    per_clause = _FUSED_LIMIT // len(references)
+    terms = _query_terms(question)
+    for number in references:
+        rows = (
+            await session.execute(
+                select(DocumentChunk.id, DocumentChunk.content)
+                .where(
+                    DocumentChunk.user_id == user_id,
+                    DocumentChunk.document_id.in_(document_ids),
+                    or_(
+                        DocumentChunk.clause_number == number,
+                        DocumentChunk.clause_number.startswith(f"{number}("),
+                        DocumentChunk.clause_number.startswith(f"{number}."),
+                    ),
+                )
+                .order_by((DocumentChunk.clause_number == number).desc(), DocumentChunk.chunk_index)
+                .limit(100)
+            )
+        ).all()
+        if not rows:
+            return []
+        ranked = _bm25_rank([(str(row.id), row.content) for row in rows], terms)
+        groups.append(ranked[:per_clause])
+    return groups
+
+
+def _keep_clause_evidence(
+    ranked: list[RetrievedChunk], references: list[str], groups: list[list[str]]
+) -> list[RetrievedChunk]:
+    """Keep a passage for each reference before filling the remaining slots."""
+    required = {}
+    for number, ids in zip(references, groups, strict=True):
+        matches = [chunk for chunk in ranked if chunk.chunk_id in ids]
+        if not matches:
+            return []
+        best = next((chunk for chunk in matches if chunk.clause_number == number), matches[0])
+        required[best.chunk_id] = best
+
+    remaining = [chunk for chunk in ranked if chunk.chunk_id not in required]
+    limit = max(settings.rerank_top_k, len(required))
+    return [*required.values(), *remaining[: limit - len(required)]]
 
 
 def _rrf_merge(vector_ids: list[str], keyword_ids: list[str], k: int = _RRF_K) -> list[str]:
     """
     Reciprocal Rank Fusion: score = sum over legs of 1 / (k + rank).
 
-    Rank-based fusion sidesteps the fact that cosine similarity and ts_rank live
+    Rank-based fusion sidesteps the fact that cosine similarity and BM25 live
     on completely different scales, so no score normalisation is needed.
     """
     scores: dict[str, float] = {}
@@ -257,7 +324,7 @@ def _rrf_merge(vector_ids: list[str], keyword_ids: list[str], k: int = _RRF_K) -
 
 
 async def _hydrate(
-    session: AsyncSession, chunk_ids: list[str], filenames: dict[str, str]
+    session: AsyncSession, chunk_ids: list[str], filenames: dict[UUID, str], user_id: UUID
 ) -> list[RetrievedChunk]:
     """Load full chunk text for the fused ids, preserving fusion order."""
     uuids = []
@@ -269,7 +336,17 @@ async def _hydrate(
     if not uuids:
         return []
 
-    result = await session.execute(select(DocumentChunk).where(DocumentChunk.id.in_(uuids)))
+    result = await session.execute(
+        select(DocumentChunk)
+        .join(Document)
+        .where(
+            Document.user_id == user_id,
+            Document.status == DocumentStatus.ready,
+            DocumentChunk.id.in_(uuids),
+            DocumentChunk.user_id == user_id,
+            DocumentChunk.document_id.in_(list(filenames)),
+        )
+    )
     chunk_map = {str(c.id): c for c in result.scalars().all()}
 
     hydrated: list[RetrievedChunk] = []
@@ -277,12 +354,14 @@ async def _hydrate(
         chunk = chunk_map.get(cid)
         if chunk is None:
             continue
-        doc_id = str(chunk.document_id)
         hydrated.append(
             RetrievedChunk(
                 chunk_id=cid,
-                document_id=doc_id,
-                filename=filenames.get(doc_id, "Unknown"),
+                document_id=str(chunk.document_id),
+                filename=filenames[chunk.document_id],
+                section=chunk.section,
+                clause_number=chunk.clause_number,
+                page_breaks=chunk.page_breaks,
                 page_number=chunk.page_number,
                 content=chunk.content,
             )
@@ -291,35 +370,36 @@ async def _hydrate(
 
 
 async def _rerank(query: str, chunks: list[RetrievedChunk], top_k: int) -> list[RetrievedChunk]:
-    """
-    Cross-encoder reranking. A bi-encoder embeds query and chunk separately; a
-    cross-encoder reads the pair together with full attention, which is far more
-    accurate but far too slow to run over every chunk, so it runs last on a
-    short list.
-    """
+    """Score question-passage pairs after candidate selection."""
     global _reranker
-    if not settings.rerank_enabled or not chunks:
+    if not settings.rerank_enabled or len(chunks) < 2:
         return chunks[:top_k]
 
     try:
-        from sentence_transformers import CrossEncoder
-
         if _reranker is None:
-            _reranker = await asyncio.to_thread(
-                CrossEncoder, settings.reranker_model, device="cpu"
-            )
+            async with _reranker_load:
+                if _reranker is None:
+                    from sentence_transformers import CrossEncoder
 
-        pairs = [[query, c.content] for c in chunks]
+                    _reranker = await asyncio.to_thread(
+                        CrossEncoder,
+                        settings.reranker_model,
+                        device="cpu",
+                        revision=settings.reranker_revision,
+                        trust_remote_code=False,
+                        automodel_args={"use_safetensors": True},
+                    )
+
+        pairs = [[query, f"{c.section or ''}\n{c.content}".strip()] for c in chunks]
         scores = await asyncio.to_thread(_reranker.predict, pairs)
 
-        for chunk, score in zip(chunks, scores, strict=True):
-            chunk.score = float(score)
-        return sorted(chunks, key=lambda c: c.score, reverse=True)[:top_k]
+        ranked = sorted(
+            zip(scores, chunks, strict=True), key=lambda result: float(result[0]), reverse=True
+        )
+        return [chunk for _, chunk in ranked[:top_k]]
     except Exception as exc:
-        # Reranking is a quality boost, not a correctness requirement: keep the
-        # RRF order rather than failing the user's question.
         logger.warning(
-            "reranker unavailable, returning RRF order",
-            extra={"error": f"{type(exc).__name__}: {exc}"},
+            "reranker unavailable, using retrieval order",
+            extra={"error": type(exc).__name__},
         )
         return chunks[:top_k]

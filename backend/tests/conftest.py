@@ -1,52 +1,91 @@
 """
 Test fixtures.
 
-Every test runs against a throwaway SQLite file and the SQL vector store, so the
-suite needs no Docker, no Postgres, no Qdrant and no network. The environment is
-set before `app` is imported because settings are read at import time.
+Tests default to temporary SQLite storage and deterministic embeddings.
+The storage integration run uses disposable services supplied by CI.
 """
+
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import tempfile
 import uuid
+from ipaddress import IPv6Address
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
 
-_TMP_DIR = Path(tempfile.mkdtemp(prefix="contractbuddy-tests-"))
+_test_storage = tempfile.TemporaryDirectory(prefix="contractbuddy-tests-")
+_TMP_DIR = Path(_test_storage.name)
 
 os.environ.update(
     {
         "DATABASE_URL": f"sqlite+aiosqlite:///{(_TMP_DIR / 'test.db').as_posix()}",
         "VECTOR_STORE": "sql",
         "UPLOAD_DIR": str(_TMP_DIR / "uploads"),
-        "REDIS_URL": "redis://127.0.0.1:6399/0",  # intentionally unreachable
+        "REDIS_URL": "",
         "GROQ_API_KEY": "",  # force the extractive provider: no network calls
         "JWT_SECRET": "test-secret-not-for-production",
-        "RERANK_ENABLED": "false",  # keep the suite fast and offline
+        "RERANK_ENABLED": "false",
+        "LOCAL_EMBED_REVISION": "",
+        "EMBEDDING_DIM": "384",
+        "APP_ENV": "test",  # keep the suite fast and offline
     }
 )
+
+if postgres := os.environ.get("CONTRACTBUDDY_TEST_DATABASE_URL"):
+    os.environ.update(
+        DATABASE_URL=postgres,
+        VECTOR_STORE="qdrant",
+        QDRANT_COLLECTION="contractbuddy_test",
+        QDRANT_URL=os.environ["CONTRACTBUDDY_TEST_QDRANT_URL"],
+        REDIS_URL=os.environ["CONTRACTBUDDY_TEST_REDIS_URL"],
+    )
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def initialised_app():
     """Import the app once and run the same startup the server would."""
-    from app.db.session import create_tables_if_missing
-    from app.db.vector_store import init_vector_store
+    from app.core.config import settings
+    from app.db.redis_client import close_redis
+    from app.db.session import create_tables_if_missing, engine
+    from app.db.vector_store import close_vector_store, init_vector_store
     from app.main import app
 
-    await create_tables_if_missing()
+    if settings.is_sqlite:
+        await create_tables_if_missing()
+    if not os.environ.get("CONTRACTBUDDY_TEST_REAL_EMBEDDINGS"):
+        from app.providers.factory import get_embedder
+
+        async def hash_embeddings(texts: list[str]) -> list[list[float]]:
+            vectors = []
+            for text in texts:
+                vector = [0.0] * 384
+                for word in re.findall(r"[a-z0-9]+", text.lower()):
+                    digest = hashlib.blake2s(word.encode(), digest_size=2).digest()
+                    vector[int.from_bytes(digest) % len(vector)] += 1
+                norm = sum(value * value for value in vector) ** 0.5 or 1
+                vectors.append([value / norm for value in vector])
+            return vectors
+
+        get_embedder().embed = hash_embeddings
     await init_vector_store()
-    return app
+    yield app
+    await close_vector_store()
+    await close_redis()
+    await engine.dispose()
 
 
 @pytest_asyncio.fixture(loop_scope="session")
 async def client(initialised_app):
     from httpx import ASGITransport, AsyncClient
 
-    transport = ASGITransport(app=initialised_app)
+    transport = ASGITransport(
+        app=initialised_app, client=(str(IPv6Address(uuid.uuid4().int)), 1234)
+    )
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
 
@@ -63,9 +102,7 @@ async def user_factory(client):
         )
         assert register.status_code == 201, register.text
 
-        login = await client.post(
-            "/api/auth/login", json={"email": email, "password": password}
-        )
+        login = await client.post("/api/auth/login", json={"email": email, "password": password})
         assert login.status_code == 200, login.text
         token = login.json()["access_token"]
         return {"Authorization": f"Bearer {token}"}, register.json()

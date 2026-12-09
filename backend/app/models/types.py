@@ -84,7 +84,7 @@ class UUIDArray(TypeDecorator):
 
     def process_result_value(self, value, dialect):
         if value is None:
-            return []
+            return None
         if dialect.name == "postgresql":
             return [v if isinstance(v, uuid.UUID) else uuid.UUID(str(v)) for v in value]
         try:

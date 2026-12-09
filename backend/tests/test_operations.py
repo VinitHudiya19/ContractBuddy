@@ -4,9 +4,10 @@ Operational behaviour: crash recovery, paging, and upload limits.
 These cover what happens when things go wrong or get large, rather than the
 happy path in test_documents.py.
 """
+
 from __future__ import annotations
 
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -39,42 +40,48 @@ async def _insert_documents(user_id: str, count: int, status: str = "ready") -> 
 class TestCrashRecovery:
     async def test_interrupted_ingestion_is_marked_failed(self, client, user_factory):
         """A document left on 'processing' by a dead process must not stay there."""
-        from app.services.recovery import INTERRUPTED_REASON, recover_interrupted_ingestions
+        from app.services.ingestion import process_document
 
         headers, user = await user_factory()
         (document_id,) = await _insert_documents(user["id"], 1, status="processing")
 
-        recovered = await recover_interrupted_ingestions()
-        assert recovered >= 1
+        assert await process_document(document_id)
 
         response = await client.get(f"/api/documents/{document_id}/status", headers=headers)
         assert response.status_code == 200
         body = response.json()
         assert body["status"] == "failed"
-        assert body["error_reason"] == INTERRUPTED_REASON
+        assert "original is missing" in body["error_reason"]
 
     async def test_recovery_leaves_finished_documents_alone(self, client, user_factory):
-        from app.services.recovery import recover_interrupted_ingestions
+        from app.services.ingestion import process_document
 
         headers, user = await user_factory()
         (document_id,) = await _insert_documents(user["id"], 1, status="ready")
 
-        await recover_interrupted_ingestions()
+        assert not await process_document(document_id)
 
         response = await client.get(f"/api/documents/{document_id}/status", headers=headers)
         assert response.json()["status"] == "ready"
 
     async def test_staging_sweep_removes_orphaned_uploads(self):
-        from app.services.ingestion import upload_dir
-        from app.services.recovery import sweep_staging_dir
+        from os import utime
 
-        orphan = upload_dir() / "orphaned-upload.pdf"
+        from app.services.recovery import sweep_staging_dir
+        from app.services.uploads import upload_dir
+
+        active = upload_dir() / f"{uuid4()}.upload"
+        active.write_bytes(b"%PDF-1.4 active")
+        orphan = upload_dir() / f"{uuid4()}.upload"
         orphan.write_bytes(b"%PDF-1.4 leftover")
+        utime(orphan, (0, 0))
 
         removed = sweep_staging_dir()
 
         assert removed >= 1
         assert not orphan.exists()
+        assert active.exists()
+        active.unlink()
 
 
 class TestPagination:
@@ -96,9 +103,7 @@ class TestPagination:
         from app.api.v1.pagination import MAX_PAGE_SIZE
 
         headers, _ = await user_factory()
-        response = await client.get(
-            f"/api/documents?limit={MAX_PAGE_SIZE + 1}", headers=headers
-        )
+        response = await client.get(f"/api/documents?limit={MAX_PAGE_SIZE + 1}", headers=headers)
         assert response.status_code == 422
 
     async def test_conversations_are_paged_too(self, client, user_factory):
@@ -124,7 +129,10 @@ class TestUploadLimits:
         return settings
 
     async def test_oversized_document_is_rejected(self, client, user_factory, tiny_limit):
+        from app.services.uploads import upload_dir
+
         headers, _ = await user_factory()
+        before = set(upload_dir().iterdir())
         payload = b"x" * (2 * 1024 * 1024)
 
         response = await client.post(
@@ -133,22 +141,6 @@ class TestUploadLimits:
             files={"file": ("big.pdf", payload, "application/pdf")},
         )
         assert response.status_code == 413
-
-    async def test_rejected_upload_leaves_no_file_behind(
-        self, client, user_factory, tiny_limit
-    ):
-        """The partial write has to be cleaned up, or disk fills with rejects."""
-        from app.services.ingestion import upload_dir
-
-        headers, _ = await user_factory()
-        before = set(upload_dir().iterdir())
-
-        await client.post(
-            "/api/documents",
-            headers=headers,
-            files={"file": ("big.pdf", b"x" * (2 * 1024 * 1024), "application/pdf")},
-        )
-
         assert set(upload_dir().iterdir()) == before
 
     async def test_oversized_contract_is_rejected(self, client, user_factory, tiny_limit):
@@ -160,5 +152,26 @@ class TestUploadLimits:
             headers=headers,
             data={"title": "Big Contract"},
             files={"file": ("big.txt", b"x" * (2 * 1024 * 1024), "text/plain")},
+        )
+        assert response.status_code == 413
+
+    async def test_streamed_body_cannot_bypass_upload_limit(self, client, user_factory, tiny_limit):
+        headers, _ = await user_factory()
+        boundary = "upload-check"
+
+        async def body():
+            yield (
+                b"--upload-check\r\n"
+                b'Content-Disposition: form-data; name="file"; filename="big.pdf"\r\n'
+                b"Content-Type: application/pdf\r\n\r\n"
+            )
+            for _ in range(25):
+                yield b"x" * 65536
+            yield b"\r\n--upload-check--\r\n"
+
+        response = await client.post(
+            "/api/documents",
+            headers={**headers, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+            content=body(),
         )
         assert response.status_code == 413

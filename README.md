@@ -1,296 +1,257 @@
-# Contract Buddy
+# ContractBuddy
 
-Upload a contract, ask questions about it, and get an answer that tells you
-which page it came from.
+Ask questions about a PDF or Word contract and open the passage behind the answer.
 
-I built this because I wanted to understand RAG properly instead of just calling
-an LLM API and trusting whatever came back. The part that took the most work is
-retrieval: a semantic search and a keyword search run at the same time, the two
-result lists get merged, a reranker sorts them, and only the top few chunks go
-to the model. Answers come back with `[S1]` markers you can click to see the
-exact text they came from.
+![ContractBuddy with the payment clause highlighted beside its cited answer](samples/contract-review.png)
 
-Each account only sees its own documents.
+## Why I built it
 
-```
-upload  ->  parse pages  ->  chunk  ->  embed  ->  store vectors
+Finding a payment deadline or a termination clause in a long contract takes time.
+Even after getting an answer, I still want to find the wording it came from.
+I built ContractBuddy to learn how to get from a document upload to an answer
+with a source I can check. That meant working through text extraction, search,
+and what happens when indexing fails or a worker stops.
 
-question  ->  vector search  --\
-                                >--  RRF merge  ->  rerank  ->  LLM  ->  answer + citations
-          ->  keyword search --/
-```
+- Upload PDF and DOCX files, track processing status, and retry failed jobs.
+- Ask about one document, a selection, or your whole library. Open cited passages
+  and download the original file.
+  The search scope stays selected while a document is reindexing.
+- Run a separate clause analysis for details such as parties, obligations, and
+  missing clauses. The report identifies whether it used rules or a hosted model.
+  PDF and DOCX reports share their original with the document library.
 
----
+## Run locally
 
-## Running it
+Use Python 3.12 and Node.js 22.12 or newer. The local setup uses SQLite and can
+answer with quoted passages without a Groq key. The first upload needs access
+to Hugging Face if the embedding model is missing from the cache.
 
-No Docker, no database server, no API key needed:
+Run these commands from the repository root on Windows.
 
-```bash
-cd backend && python -m venv .venv && .venv/Scripts/activate && pip install -r requirements.txt && uvicorn app.main:app --reload
-```
-
-Use `source .venv/bin/activate` on macOS or Linux. Open
-<http://localhost:8000>, create an account, and upload something. There's a
-sample contract in `samples/` if you don't have one to hand.
-
-First start takes a minute or two while it downloads the embedding and reranker
-models (~275 MB). That only happens once.
-
-It runs with nothing installed because each external service has a fallback:
-
-| Service | Set with | Without it |
-|---|---|---|
-| PostgreSQL | `DATABASE_URL` | SQLite, tables created on startup |
-| Qdrant | `QDRANT_URL` | vectors in a table, searched with NumPy |
-| Redis | `REDIS_URL` | no rate limiting, status read from the database |
-| LLM | `GROQ_API_KEY` | answers are quoted from the sources, not generated |
-
-For real generated answers, grab a free [Groq](https://console.groq.com) key and
-put it in `.env`:
-
-```bash
-GROQ_API_KEY=gsk_your_key_here
+```powershell
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+npm --prefix frontend ci
+npm --prefix frontend run build
+cd backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-### With Docker
+On macOS or Linux, use `test -f .env || cp .env.example .env` for the first
+command and `.venv/bin/python` for the last two.
 
-```bash
+Open [localhost:8000](http://localhost:8000), create an account, and upload the
+[sample agreement](samples/service-agreement.pdf). Once it is ready, ask
+“What are the payment terms?” and open the source attached to the answer.
+
+For frontend development, leave FastAPI running and run `npm --prefix frontend run dev`
+from the repository root. Open [localhost:5173](http://localhost:5173). Vite proxies
+`/api` to FastAPI during development. FastAPI serves the compiled build at port 8000.
+
+### Docker and database migrations
+
+With Docker Compose installed, create `.env` from `.env.example` and run the command
+below from the repository root.
+
+```sh
 docker compose up --build
 ```
 
-Starts PostgreSQL, Redis, Qdrant and the API together. The compose file
-overrides the connection URLs, so the same code picks up the real services.
+Compose builds the React assets and starts FastAPI, PostgreSQL, Qdrant, and Redis.
+FastAPI serves the UI and API on the same origin. Compose binds the app to
+`127.0.0.1:8000` and persists the database, index, uploads, and model cache.
+The API entrypoint runs Alembic before starting. For separately managed
+PostgreSQL, set `DATABASE_URL` and run `python -m alembic upgrade head` from
+`backend/` with the virtual environment active. SQLite sets up its schema at startup.
 
----
+Set `WEB_CONCURRENCY=2` in `.env` to try multiple API workers.
+Use a shared PostgreSQL database, upload directory, Qdrant collection, and
+embedding configuration. Use one worker with SQLite.
 
-## How the retrieval works
+For a hosted install, put an HTTPS reverse proxy in front of the API and allow SSE
+responses to stream through it. Set `APP_ENV=production`, a random `JWT_SECRET`,
+and `CORS_ORIGINS` for your hostname. Supply a URL-safe `POSTGRES_PASSWORD` on a
+fresh Compose install. An existing database volume keeps its current password.
+Keep the backing services private and check `/health` after startup.
 
-This is the part I'd want to talk about.
+## Architecture
 
-**Ingestion.** PDFs are read page by page with PyMuPDF, DOCX with python-docx.
-The text is split into ~500-token chunks with 50 tokens of overlap, and each
-chunk stores the page it started on. That page number is the only reason
-citations work later.
-
-(DOCX has no real pages, so for those I group paragraphs and estimate. It's an
-approximation and I'd rather say so than pretend otherwise.)
-
-**Two searches, run together.**
-
-- **Vector** — the question is embedded with `all-MiniLM-L6-v2` (384-dim) and
-  compared by cosine similarity. This one gets meaning: ask about "cost" and it
-  finds a chunk about "pricing". Top 15.
-- **Keyword** — Postgres `tsvector` with a GIN index, or per-term matching on
-  SQLite. This one gets exact strings: contract numbers, party names, "Net 45".
-  Top 15.
-
-Neither is enough alone. Vector search misses exact identifiers, keyword search
-misses anything worded differently. That's the whole reason for running both.
-
-**Merging with RRF.** Now there are two ranked lists, but cosine similarity and
-`ts_rank` are on totally different scales, so averaging them means nothing. RRF
-throws the scores away and uses position only:
-
-```
-score = sum over both lists of  1 / (60 + rank)
+```mermaid
+flowchart LR
+    Browser[React workspace] --> API[FastAPI]
+    API --> SQL[(PostgreSQL or SQLite)]
+    API --> Redis[(Redis)]
+    API --> Files[Private uploads]
+    SQL -->|Pending documents| Worker[Indexing worker]
+    Worker -->|Read originals| Files
+    Worker -->|Write vectors| Vectors[(Qdrant or SQL vectors)]
+    Worker -->|Update status| SQL
+    API -->|Vector search| Vectors
+    API -->|Optional hosted answers| Groq[Groq]
 ```
 
-A chunk both searches put second beats one that only a single search put first.
-If two independent methods agree, that's a better signal than one being very
-confident. Top 30 continue.
+| Technology | What it does here |
+| --- | --- |
+| Python, FastAPI, Uvicorn | API, static file serving, and background worker lifecycle |
+| SQLAlchemy and Alembic | Async data access and PostgreSQL schema migrations |
+| PostgreSQL and SQLite | Application records and keyword retrieval. SQLite supports local development |
+| PyMuPDF and python-docx | Extract PDF text and read Word paragraphs and tables |
+| Sentence Transformers and Qdrant | Generate embeddings locally and search them in Qdrant. The local setup stores vectors in SQL |
+| Redis | Rate limiting and access-token revocation |
+| Groq | Optional hosted answers and clause extraction. The app can answer with excerpts locally |
+| React, TypeScript, Vite, Tailwind CSS | Workspace, typed API client, uploads, chat, and citation navigation |
+| Docker Compose | Runs the app together with PostgreSQL, Qdrant, and Redis |
 
-**Reranking.** The embedding model encodes the question and the chunk
-separately, so it never actually compares them. A cross-encoder
-(`ms-marco-MiniLM-L-6-v2`) reads both together, which is much better but far too
-slow to run over a whole database. So it runs on those 30 and keeps the best 5.
+### From upload to index
 
-**Generation.** Those 5 get labelled `[S1]`–`[S5]` and go into the prompt. The
-model is told to cite inline and to say so when the sources don't answer the
-question. The answer streams back over SSE, citations first, then tokens. I
-parse the markers back out and keep only the citations it actually used.
+1. The upload handler checks the file type, size, and account quota. It stores the
+   original privately and saves a `queued` record. An identical file can reuse
+   an existing document in the same account.
+2. A worker reads PDF text blocks and ruled tables or Word headings and table rows.
+   Numbered clauses stay together across consecutive PDF pages when they fit.
+   Oversized clauses split into passages that share the same clause number.
+3. The worker saves passages and embeds them in batches. It sets the document to
+   `ready` after the vector writes finish. Failed jobs report an error and can be retried.
 
----
+### From question to cited answer
 
-## Keeping accounts apart
+1. The API checks the account and conversation scope. Search only considers
+   owned, ready documents.
+2. A reference such as `Section 4.2(b)` restricts the search to that clause and its subclauses.
+   For comparisons, retrieval and prompt construction reserve room for each requested clause.
+   General questions use vector search and BM25 ranking over a keyword shortlist.
+   Reciprocal Rank Fusion combines the lists. The local cross-encoder can rerank
+   up to 25 candidates and keep five passages by default.
+3. Each hosted answer point needs a source ID and a verbatim quote. The app
+   checks the quote and adds the clause number and PDF page or page range from
+   the source. Dates, amounts, and deadlines use complete quoted sentences or
+   table rows. Clicking the citation highlights the quote in the reader.
+   When there is insufficient evidence, the app says so. If the provider fails
+   or the answer fails validation, the app can fall back to quoted excerpts.
 
-Every document, chunk and vector stores a `user_id`, and the filter goes inside
-the search rather than after it:
+For existing documents, open the document library and choose **Reindex** to
+rebuild clause metadata or refresh vectors after changing the embedding model
+or its pinned revision. PostgreSQL installations need the latest Alembic
+migration before starting the app.
 
-- Qdrant — `user_id` payload filter in the search request
-- SQL vector store — `WHERE user_id = ...` before anything is scored
-- keyword search and every repository — `user_id` in the `WHERE` clause
+### Engineering decisions
 
-Filtering afterwards would be worse than it looks. You'd ask for the top 10,
-then drop the ones belonging to someone else, and end up with 3 results. Or
-none.
+- **Hybrid search.** Keyword search can catch clause numbers and exact terms.
+  Embeddings help when the question uses different wording. Rank fusion gives
+  both searches a say without comparing their raw scores.
+- **Evidence and access.** The user’s account scopes both SQL and vector queries.
+  The app treats retrieved text as untrusted data and gives the model no tools
+  or database access. With Groq enabled, the provider receives the question and
+  selected excerpts for chat. Passwords use bcrypt, and refresh tokens are
+  stored as hashes and rotated on use. The browser keeps tokens in session storage.
+  Protected API responses use `no-store`. React renders answer text without raw
+  HTML and FastAPI restricts scripts and styles to the app's origin.
+- **Recovery.** Document state lives in SQL. A PostgreSQL advisory lock coordinates
+  workers for each document and uses an extra connection during processing.
+  After a worker stops, another can claim the job and repeat vector writes using
+  stable IDs. SQL and Qdrant commit independently. SQL controls when a document
+  is searchable and tracks file and vector deletions for retry.
+- **Short database sessions.** Retrieval returns each SQL connection to the pool once
+  its query finishes. Embedding, reranking, and answer generation can take longer
+  than a SQL read, especially when a model is loading.
 
-Asking for another account's document returns 404 rather than 403, so the API
-never confirms it exists.
+### Data and code layout
 
-`backend/tests/test_auth.py::TestTenantIsolation` covers this for documents and
-conversations, including that a fresh account sees nothing.
+A user owns documents, conversations, refresh tokens, and clause-analysis reports.
+Documents have passages. Conversations store messages and citations. Clause-analysis
+reports keep file versions so an original can be analyzed again. New PDF and
+DOCX reports reuse a library document in the same account and count its file
+toward the quota once. Delete the linked reports before deleting their library
+document. Existing reports keep their original files and can still be reanalyzed.
+SQL stores these relationships and Qdrant stores vectors and their lookup metadata.
 
----
-
-## Stack
-
-| Layer | What I used |
-|---|---|
-| API | FastAPI, Uvicorn, Pydantic v2, SSE for streaming |
-| Database | SQLAlchemy 2 (async), PostgreSQL or SQLite, Alembic |
-| Vectors | Qdrant, or the built-in SQL store |
-| Models | `all-MiniLM-L6-v2` (embeddings), `ms-marco-MiniLM-L-6-v2` (rerank), Groq `openai/gpt-oss-20b` (answers) |
-| Redis | rate limiting, JWT revocation on logout, status cache |
-| Frontend | plain HTML/CSS/JS, no build step |
-| CI | GitHub Actions, ruff and pytest on every push |
-
-Nothing in the routes or services imports an LLM SDK. They ask
-`app/providers/factory.py` for an `LLMProvider`. Groq is the only one
-implemented right now; with no API key the factory returns the extractive
-provider instead, which is what keeps the app usable on a fresh clone. Adding
-another means writing one class behind the same interface.
-
-Auth is JWT with 15-minute access tokens and refresh-token rotation, so a
-stolen refresh token works at most once. Logout puts the token's `jti` in Redis
-until it would have expired anyway.
-
----
-
-## API
-
-Swagger at <http://localhost:8000/docs>.
-
-| Method | Path | Does |
-|---|---|---|
-| `POST` | `/api/auth/register` · `/login` · `/refresh` · `/logout` | JWT with refresh rotation |
-| `GET` `POST` `DELETE` | `/api/documents` | upload, list, delete (PDF/DOCX, 20 MB) |
-| `GET` | `/api/documents/{id}/status` | has indexing finished |
-| `POST` | `/api/documents/{id}/summarize` | map-reduce summary of the document |
-| `POST` | `/api/conversations/{id}/messages` | ask something, `stream:true` for SSE |
-| `PATCH` | `/api/conversations/{id}` | rename, or limit to certain documents |
-| `POST` | `/api/contracts` | upload and extract structured fields |
-| `GET` | `/health` | status of each dependency |
-
-`/api/documents` and `/api/conversations` take `limit` (default 50, max 200) and
-`offset`. They're ordered by timestamp with the id as a tiebreaker, so a row
-can't shift between pages and come back twice.
-
-```bash
-curl -X POST http://localhost:8000/api/auth/register -H "Content-Type: application/json" -d '{"email":"you@example.com","password":"a-strong-password","full_name":"Your Name"}'
+```text
+backend/
+  app/
+    api/             HTTP routes
+    services/        Uploads, indexing, retrieval, and answers
+    models/          SQLAlchemy records
+    schemas/         Request and response validation
+    db/              Storage clients and Alembic migrations
+    providers/       Embedding and answer providers
+  tests/             API, storage, retrieval, and worker tests
+frontend/
+  src/               React pages, review components, and typed API client
+  tests/             API client and browser workflows
+samples/             Demo contract
 ```
 
----
+## Configuration
 
-## Contract analysis
+Start from [.env.example](.env.example). It enables a working local setup.
+Keep real keys and database credentials in the environment or a private `.env`.
 
-`POST /api/contracts` pulls out parties, obligations, payment terms and value,
-and scores the contract on how many of ten expected clause types it can find
-(termination, liability, confidentiality, governing law, dispute resolution,
-data protection, IP, service levels, force majeure, payment).
+| Setting | Example or purpose |
+| --- | --- |
+| `APP_ENV`, `JWT_SECRET`, `CORS_ORIGINS` | For an HTTPS deployment, set `APP_ENV=production`, use a random signing secret of at least 32 characters, and set allowed origins |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./contractbuddy.db` locally. Use a `postgresql+asyncpg://` DSN for PostgreSQL |
+| `VECTOR_STORE`, `QDRANT_URL`, `QDRANT_COLLECTION`, `QDRANT_API_KEY` | Use `sql` locally and `qdrant` in Compose. Set the collection and key when your Qdrant setup needs them |
+| `REDIS_URL` | Empty is allowed locally. Redis is required in production mode |
+| `GROQ_API_KEY`, `GROQ_MODEL` | Leave the key empty for quoted excerpts. Set a key to enable hosted generation |
+| `UPLOAD_DIR`, `MAX_UPLOAD_SIZE_MB`, `USER_STORAGE_QUOTA_MB`, `INGESTION_MAX_RETRIES` | Private upload path, upload limits, and indexing retry budget |
+| `LOCAL_EMBED_MODEL`, `LOCAL_EMBED_REVISION`, `EMBEDDING_DIM` | Embedding model, pinned commit, and expected vector dimension |
+| `RERANKER_MODEL`, `RERANKER_REVISION` | Reranker and pinned commit |
+| `CHUNK_TOKENS`, `CONTEXT_CHARS`, `RERANK_ENABLED` | Passage size, prompt budget, and local reranking. The reranker downloads its model on the first question if it is missing from the cache |
+| `APP_PORT`, `WEB_CONCURRENCY` | Compose host port and API worker count. Defaults are `8000` and `1` |
 
-The LLM is asked for a fixed JSON schema, and every field is checked and
-converted before it reaches the database, because models do return a string
-where a number belongs or wrap the JSON in a code fence. With no LLM it falls
-back to regex and keyword rules over the text.
+The built-in models use pinned Hugging Face commits and load safetensors weights.
+Set a full commit SHA when overriding either model. Embedding overrides use a
+standard Sentence Transformers layout with pooling and optional normalization.
 
-Either way the response carries `analysis_source`, set to `"llm"` or
-`"rules"`, and the UI badges them differently. Showing regex output and model
-output as the same thing felt wrong. Anything the document doesn't mention comes
-back `null` and renders as `—`, never a guess.
+## API overview
 
----
+See [Swagger UI](http://localhost:8000/docs) for the full API.
+
+| Route | What it does |
+| --- | --- |
+| `POST /api/auth/{register,login,refresh,logout}` | Account and token lifecycle |
+| `GET, POST /api/documents` | List or upload documents |
+| `GET /api/documents/{id}/{status,file,passages}` | Check indexing, download an original, or open a passage |
+| `POST /api/documents/{id}/{retry,summarize}`, `POST /api/reindex` | Retry indexing, summarize, or rebuild an index |
+| `GET, POST /api/conversations` | List or create conversations |
+| `GET, POST /api/conversations/{id}/messages` | Read history or ask a question |
+| `GET, POST /api/contracts`, `POST /api/contracts/{id}/analyze` | List, run, or rerun clause analysis |
+| `GET /health` | Check backing services |
 
 ## Tests
 
-```bash
-cd backend && pytest -q
+From the repository root on Windows, after installing the dependencies:
+
+```powershell
+Push-Location backend
+.\.venv\Scripts\python.exe -m pytest -q
+Pop-Location
+npm --prefix frontend run build
+npm --prefix frontend test
+npm --prefix frontend run test:browser
+$env:TEST_PYTHON = (Resolve-Path backend/.venv/Scripts/python.exe).Path
+npm --prefix frontend run test:e2e
 ```
 
-74 tests, no Docker or network needed. The suite runs on SQLite with the SQL
-vector store and the extractive provider, so it works offline and without API
-keys. It covers RRF fusion, chunk overlap and page mapping, query tokenising,
-auth and refresh rotation, account isolation, the full upload to cited answer
-path, the contract analysis parsing, and the failure cases: interrupted
-ingestion, oversized uploads, and paging.
+The browser tests use Edge by default. Set `BROWSER_CHANNEL=chrome` to use Chrome.
+The focused workflow simulates upload and generation failures. The end-to-end
+test starts FastAPI with a temporary database, uploads the bundled PDF, checks
+its cited answer and download, and verifies that another account is denied access.
+CI also runs linting, type checking, PostgreSQL migrations and worker recovery
+against PostgreSQL, Qdrant, and Redis. [CI workflow](.github/workflows/ci.yml)
 
-```bash
-ruff check app tests
-```
+See the [audit](AUDIT_REPORT.md) and [implementation plan](IMPLEMENTATION_PLAN.md)
+for the migration scope.
 
----
+## Limitations and next steps
 
-## Deploying
-
-It's an ordinary Docker image with nothing platform-specific in it. Two ways:
-
-**Single container.** SQLite and the built-in vector store handle everything:
-
-```bash
-docker build -f backend/Dockerfile -t contractbuddy .
-```
-
-```bash
-docker run -p 8000:8000 -e APP_ENV=production -e JWT_SECRET="$(openssl rand -hex 32)" -e CORS_ORIGINS=https://your-domain.com -e GROQ_API_KEY=gsk_your_key contractbuddy
-```
-
-**With real services.** Same image, set `DATABASE_URL`, `REDIS_URL` and
-`QDRANT_URL`. `docker-compose.yml` is the working example.
-
-With `APP_ENV=production` the app refuses to start if the JWT secret is still
-`change-me` or `CORS_ORIGINS` still contains `*`. The loose defaults are what
-let it run with no config, and forgetting one would mean deploying an app whose
-tokens anyone can forge.
-
-Against Postgres the entrypoint runs migrations on every start, so deploying is
-a restart. On SQLite it skips them and lets the app build its own tables, since
-the first migration creates a GIN index and that's Postgres-only.
-
-Needs about 600 MB of RAM once both models are loaded, in a ~2 GB image, mostly
-CPU torch. So 512 MB free tiers won't work. `RERANK_ENABLED=false` drops the
-cross-encoder and some memory, at the cost of worse answers.
-
----
-
-## Layout
-
-```
-backend/app/
-  api/v1/        route handlers, one file per resource
-  core/          config, security, logging, exceptions
-  db/            engine, session, Qdrant client, vector store
-  models/        SQLAlchemy models
-  repositories/  the queries, so routes stay thin
-  providers/     LLM and embedding adapters behind one interface
-  services/      ingestion, retrieval, generation, summarization, analysis
-frontend/        two pages, login and workspace
-samples/         a contract to try it with
-```
-
----
-
-## What's missing
-
-- **The SQL vector store checks every row.** O(n) per query. Fine for a demo,
-  not for real data, which is what Qdrant's HNSW index is for.
-- **Ingestion runs in a FastAPI background task**, so a restart kills whatever
-  was mid-upload. Startup marks those documents failed and tells you to upload
-  again, which at least beats a spinner that never stops, but it can't resume
-  them — the staged file has no link back to its row. A real queue (Celery, RQ)
-  with retries is the actual fix; I skipped it because it would mean the app no
-  longer runs on a clean clone.
-- **Chunking is fixed-size.** Splitting on clause boundaries would keep legal
-  provisions in one piece. Next thing I'd do.
-- **I haven't measured retrieval quality.** I can explain why the design should
-  work, but I don't have numbers. A labelled question set and recall@k would
-  settle it either way.
-- **Rate limiting fails open** when Redis is down. Fine here, wrong for
-  anything public.
-- **No per-account storage quota.** Uploads are capped at 20 MB each but not in
-  total, so one account can fill the disk a file at a time.
-
----
-
-## Licence
-
-MIT.
+- Scanned PDFs need OCR before upload. Adding OCR would make image-only pages searchable.
+- Numbered-clause detection uses visible numbering. Word files have section labels
+  and clause numbers where available. PDF table extraction works best with ruled tables.
+- Citation checks verify the quoted text. The reader still needs to check the
+  model’s interpretation, especially when a clause has exceptions. I would test
+  that against a larger set of contracts and questions.
+- An embedding model change requires reindexing for vector search. A dimension
+  change also requires a new Qdrant collection. Index reconciliation would help
+  detect missing vectors when SQL and the vector store get out of sync.

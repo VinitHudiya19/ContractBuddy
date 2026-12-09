@@ -32,9 +32,9 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def _handle_app_error(request: Request, exc: AppError) -> JSONResponse:
         rid = request_id_ctx.get()
         if exc.status_code >= 500:
-            logger.error("app error", extra={"code": exc.code}, exc_info=exc)
+            logger.error("app error", extra={"code": exc.code})
         else:
-            logger.info("handled error", extra={"code": exc.code, "error_message": exc.message})
+            logger.info("handled error", extra={"code": exc.code})
         return JSONResponse(
             status_code=exc.status_code,
             content=_envelope(exc.code, exc.message, rid),
@@ -60,6 +60,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             403: "FORBIDDEN",
             404: "NOT_FOUND",
             405: "METHOD_NOT_ALLOWED",
+            413: "FILE_TOO_LARGE",
         }.get(
             exc.status_code, "HTTP_ERROR"
         )
@@ -71,7 +72,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def _handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
         rid = request_id_ctx.get()
-        logger.error("unhandled exception", exc_info=exc)
+        logger.error("unhandled exception", extra={"error_type": type(exc).__name__})
         return JSONResponse(
             status_code=500,
             content=_envelope("INTERNAL_ERROR", "An unexpected error occurred.", rid),

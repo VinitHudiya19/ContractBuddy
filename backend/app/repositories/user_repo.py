@@ -1,16 +1,9 @@
-"""
-User + refresh-token data access.
-
-Repositories isolate DB access from business logic (services/routers) so the
-query surface is small and testable. Nothing here commits; the
-caller owns the transaction boundary.
-"""
 from __future__ import annotations
 
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import hash_refresh_token
@@ -21,7 +14,6 @@ class UserRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    # ---- users ----
     async def get_by_id(self, user_id: UUID) -> User | None:
         return await self.session.get(User, user_id)
 
@@ -31,9 +23,7 @@ class UserRepository:
         )
         return result.scalar_one_or_none()
 
-    async def create(
-        self, *, email: str, hashed_password: str, full_name: str
-    ) -> User:
+    async def create(self, *, email: str, hashed_password: str, full_name: str) -> User:
         user = User(
             email=email.lower(),
             hashed_password=hashed_password,
@@ -43,23 +33,6 @@ class UserRepository:
         await self.session.flush()
         return user
 
-    async def list_all(self, *, search: str | None = None, limit: int = 100, offset: int = 0):
-        stmt = select(User).order_by(User.created_at.desc())
-        if search:
-            like = f"%{search.lower()}%"
-            stmt = stmt.where(
-                func.lower(User.email).like(like) | func.lower(User.full_name).like(like)
-            )
-        stmt = stmt.limit(limit).offset(offset)
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
-
-    async def set_active(self, user: User, is_active: bool) -> User:
-        user.is_active = is_active
-        await self.session.flush()
-        return user
-
-    # ---- refresh tokens ----
     async def store_refresh_token(
         self, *, user_id: UUID, raw_token: str, expires_at: datetime
     ) -> RefreshToken:
@@ -78,19 +51,23 @@ class UserRepository:
         )
         return result.scalar_one_or_none()
 
-    async def revoke_refresh_token(self, rt: RefreshToken) -> None:
-        rt.revoked = True
-        await self.session.flush()
+    async def revoke_refresh_token(self, rt: RefreshToken) -> bool:
+        result = await self.session.execute(
+            update(RefreshToken)
+            .where(RefreshToken.id == rt.id, RefreshToken.revoked.is_(False))
+            .values(revoked=True)
+        )
+        return bool(result.rowcount)
 
     async def revoke_all_for_user(self, user_id: UUID) -> None:
-        result = await self.session.execute(
-            select(RefreshToken).where(
-                RefreshToken.user_id == user_id, RefreshToken.revoked.is_(False)
+        await self.session.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == user_id,
+                RefreshToken.revoked.is_(False),
             )
+            .values(revoked=True)
         )
-        for rt in result.scalars().all():
-            rt.revoked = True
-        await self.session.flush()
 
     @staticmethod
     def is_refresh_token_valid(rt: RefreshToken) -> bool:

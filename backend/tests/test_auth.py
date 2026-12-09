@@ -130,16 +130,13 @@ class TestTenantIsolation:
         assert upload.status_code == 201
         document_id = upload.json()["id"]
 
+        status_url = f"/api/documents/{document_id}/status"
+        assert (await client.get(status_url, headers=alice_headers)).status_code == 200
         bob_list = await client.get("/api/documents", headers=bob_headers)
         assert bob_list.status_code == 200
-        assert document_id not in [d["id"] for d in bob_list.json()]
+        assert bob_list.json() == []
 
-        # Direct access by id must 404, not 403 — no existence disclosure.
-        assert (
-            await client.get(
-                f"/api/documents/{document_id}/status", headers=bob_headers
-            )
-        ).status_code == 404
+        assert (await client.get(status_url, headers=bob_headers)).status_code == 404
         assert (
             await client.delete(f"/api/documents/{document_id}", headers=bob_headers)
         ).status_code == 404
@@ -156,6 +153,9 @@ class TestTenantIsolation:
         assert created.status_code == 201
         conversation_id = created.json()["id"]
 
+        bob_list = await client.get("/api/conversations", headers=bob_headers)
+        assert bob_list.status_code == 200
+        assert bob_list.json() == []
         assert (
             await client.get(
                 f"/api/conversations/{conversation_id}/messages", headers=bob_headers
@@ -169,14 +169,3 @@ class TestTenantIsolation:
                 json={"question": "Anything secret in here?", "stream": False},
             )
         ).status_code == 404
-
-    async def test_new_account_sees_nothing_from_other_accounts(self, client, user_factory):
-        """A fresh sign-up starts empty regardless of what other accounts hold."""
-        alice_headers, _ = await user_factory()
-        await client.post(
-            "/api/conversations", headers=alice_headers, json={"title": "Alice private"}
-        )
-
-        bob_headers, _ = await user_factory()
-        assert (await client.get("/api/conversations", headers=bob_headers)).json() == []
-        assert (await client.get("/api/documents", headers=bob_headers)).json() == []

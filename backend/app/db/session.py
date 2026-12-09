@@ -6,6 +6,7 @@ zero-setup local mode). SQLite gets WAL journaling and a busy timeout so that
 background ingestion and live API requests can write concurrently instead of
 tripping over "database is locked".
 """
+
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
@@ -80,7 +81,7 @@ async def create_tables_if_missing() -> None:
     missing nullable columns. It never drops or retypes anything.
     """
     # Imported for the side effect of registering every model on Base.metadata.
-    from app.models import contract, conversation, document, user  # noqa: F401
+    import app.models  # noqa: F401
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

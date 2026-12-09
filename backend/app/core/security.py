@@ -8,6 +8,7 @@ on an otherwise stateless token.
 Refresh tokens are just random strings. Only their SHA-256 hash is stored, and
 each one is replaced on use, so a stolen refresh token works at most once.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -22,7 +23,6 @@ from passlib.context import CryptContext
 from app.core.config import settings
 from app.core.exceptions import InvalidTokenError
 
-# bcrypt with an explicit, strong cost factor (spec asks for 12+).
 pwd_context = CryptContext(
     schemes=["bcrypt"],
     deprecated="auto",
@@ -30,7 +30,6 @@ pwd_context = CryptContext(
 )
 
 
-# ---- Passwords ----
 def hash_password(plain: str) -> str:
     # bcrypt only considers the first 72 bytes; guard longer inputs explicitly.
     return pwd_context.hash(plain[:72])
@@ -43,7 +42,6 @@ def verify_password(plain: str, hashed: str) -> bool:
         return False
 
 
-# ---- Access tokens (JWT) ----
 def create_access_token(
     *, user_id: str, expires_minutes: int | None = None
 ) -> tuple[str, str, datetime]:
@@ -51,9 +49,7 @@ def create_access_token(
     Returns (token, jti, expires_at). The `jti` lets us blacklist on logout.
     """
     now = datetime.now(UTC)
-    expire = now + timedelta(
-        minutes=expires_minutes or settings.access_token_expire_minutes
-    )
+    expire = now + timedelta(minutes=expires_minutes or settings.access_token_expire_minutes)
     jti = uuid.uuid4().hex
     payload: dict[str, Any] = {
         "sub": str(user_id),
@@ -69,9 +65,7 @@ def create_access_token(
 def decode_access_token(token: str) -> dict[str, Any]:
     """Decode + validate an access token. Raises InvalidTokenError on any issue."""
     try:
-        payload = jwt.decode(
-            token, settings.jwt_secret, algorithms=[settings.jwt_algorithm]
-        )
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
     except JWTError as exc:
         raise InvalidTokenError() from exc
 
@@ -82,7 +76,6 @@ def decode_access_token(token: str) -> dict[str, Any]:
     return payload
 
 
-# ---- Refresh tokens (opaque, hashed at rest) ----
 def generate_refresh_token() -> str:
     """A high-entropy opaque token. The raw value is returned to the client once."""
     return secrets.token_urlsafe(48)

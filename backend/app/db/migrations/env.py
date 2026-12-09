@@ -1,64 +1,57 @@
-"""
-Alembic environment.
-
-Runs migrations synchronously using a psycopg2-style URL derived from the app's
-async DATABASE_URL (we strip the `+asyncpg` driver suffix so Alembic uses the
-default sync driver). Target metadata is the app's declarative Base with all
-models imported, so autogenerate sees every table.
-"""
-from __future__ import annotations
-
+import asyncio
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from alembic.runtime.environment import NameFilterParentNames
+from sqlalchemy import Connection, pool
+from sqlalchemy.ext.asyncio import create_async_engine
 
-# Import models so they register on Base.metadata.
-import app.models  # noqa: F401,E402
+import app.models  # noqa: F401
 from app.core.config import settings
 from app.db.session import Base
 
-config = context.config
-
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
-
-# Alembic + SQLAlchemy migrations run on a sync driver. Convert the async URL.
-sync_url = settings.database_url.replace("+asyncpg", "").replace("+aiosqlite", "")
-config.set_main_option("sqlalchemy.url", sync_url)
-
-target_metadata = Base.metadata
+if context.config.config_file_name:
+    fileConfig(context.config.config_file_name)
 
 
-def run_migrations_offline() -> None:
+def include_name(name: str | None, type_: str, parent_names: NameFilterParentNames) -> bool:
+    # PostgreSQL keyword search uses these objects from 0001_initial. SQLite has neither.
+    if parent_names.get("table_name") == "document_chunks":
+        return (type_, name) not in {
+            ("column", "content_tsv"),
+            ("index", "ix_document_chunks_content_tsv"),
+        }
+    return True
+
+
+def run_migrations(connection: Connection) -> None:
     context.configure(
-        url=sync_url,
-        target_metadata=target_metadata,
-        literal_binds=True,
-        dialect_opts={"paramstyle": "named"},
+        connection=connection,
+        target_metadata=Base.metadata,
         compare_type=True,
+        include_name=include_name,
     )
     with context.begin_transaction():
         context.run_migrations()
 
 
-def run_migrations_online() -> None:
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            compare_type=True,
-        )
-        with context.begin_transaction():
-            context.run_migrations()
+async def run_online() -> None:
+    engine = create_async_engine(settings.resolved_database_url, poolclass=pool.NullPool)
+    try:
+        async with engine.connect() as connection:
+            await connection.run_sync(run_migrations)
+    finally:
+        await engine.dispose()
 
 
 if context.is_offline_mode():
-    run_migrations_offline()
+    context.configure(
+        url=settings.resolved_database_url,
+        target_metadata=Base.metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+    )
+    with context.begin_transaction():
+        context.run_migrations()
 else:
-    run_migrations_online()
+    asyncio.run(run_online())

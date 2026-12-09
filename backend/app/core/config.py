@@ -4,25 +4,27 @@ Application configuration.
 Everything comes from the environment (pydantic-settings), with defaults that
 let the app run on a clean checkout. See `.env.example`.
 """
+
 from __future__ import annotations
 
-from functools import lru_cache
+import re
 from pathlib import Path
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# config.py → core → app → backend → repo root
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _REPO_ROOT = _BACKEND_DIR.parent
 
-# Absolute paths so settings do not change depending on which directory the
-# process was launched from. Later files win, so the repo-root `.env` is the
-# single source of truth; `backend/.env` is only a legacy fallback.
+# Resolve paths from the checkout. The root file overrides the legacy backend file.
 _ENV_FILES = (_BACKEND_DIR / ".env", _REPO_ROOT / ".env")
 
 VectorStoreName = Literal["auto", "qdrant", "sql"]
+_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+_EMBED_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+_RERANKER_REVISION = "c5ee24cb16019beea0893ab7796b1df96625c6b8"
 
 
 class Settings(BaseSettings):
@@ -40,11 +42,12 @@ class Settings(BaseSettings):
 
     # ---- Infrastructure ----
     database_url: str = "sqlite+aiosqlite:///./contractbuddy.db"
-    redis_url: str = "redis://localhost:6379/0"
+    redis_url: str = ""
     qdrant_url: str = "http://localhost:6333"
+    qdrant_api_key: str | None = None
     qdrant_collection: str = "document_chunks"
     # auto = use Qdrant when reachable, else the built-in SQL vector store.
-    vector_store: VectorStoreName = "auto"
+    vector_store: VectorStoreName = "sql"
 
     # ---- Auth ----
     jwt_secret: str = "change-me"
@@ -53,35 +56,65 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 7
 
     # ---- CORS ----
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,*"
+    cors_origins: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000"
+    )
 
-    # ---- Uploads ----
+    # ---- Uploads & Storage Quota ----
     max_upload_size_mb: int = 20
+    user_storage_quota_mb: int = 100
     upload_dir: str = "storage"
 
+    # ---- Ingestion ----
+    ingestion_max_retries: int = Field(default=3, ge=1, le=10)
+
     # ---- Models ----
-    local_embed_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    local_embed_model: str = _EMBED_MODEL
+    local_embed_revision: str | None = None
     embedding_dim: int = 384
-    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    reranker_model: str = _RERANKER_MODEL
+    reranker_revision: str | None = None
 
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-20b"
-    # Generous enough for a long answer, short enough that a stuck call fails
-    # instead of pinning the worker until the client gives up.
     llm_timeout_seconds: float = 60.0
     llm_max_retries: int = 2
 
     # ---- Retrieval tuning ----
-    chunk_tokens: int = 500
-    chunk_overlap_tokens: int = 50
-    vector_top_k: int = 15
-    keyword_top_k: int = 15
-    rerank_top_k: int = 5
+    chunk_tokens: int = Field(default=220, ge=30, le=800)
+    chunk_overlap_tokens: int = Field(default=24, ge=0, le=200)
+    vector_top_k: int = Field(default=25, ge=1, le=100)
+    keyword_top_k: int = Field(default=25, ge=1, le=100)
+    rerank_top_k: int = Field(default=5, ge=1, le=12)
     rerank_enabled: bool = True
+    context_chars: int = Field(default=12_000, ge=1000, le=40_000)
 
     # ---- Rate limiting ----
     rate_limit_requests: int = 60
     rate_limit_window_seconds: int = 60
+    rate_limit_fail_closed: bool = False
+
+    @model_validator(mode="after")
+    def _pin_model_revisions(self) -> Settings:
+        self.local_embed_revision = self._model_revision(
+            "LOCAL_EMBED_REVISION",
+            self.local_embed_revision,
+            _EMBED_REVISION if self.local_embed_model == _EMBED_MODEL else "",
+        )
+        if self.rerank_enabled:
+            self.reranker_revision = self._model_revision(
+                "RERANKER_REVISION",
+                self.reranker_revision,
+                _RERANKER_REVISION if self.reranker_model == _RERANKER_MODEL else "",
+            )
+        return self
+
+    @staticmethod
+    def _model_revision(name: str, value: str | None, default: str) -> str:
+        revision = (value or "").strip() or default
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+            raise ValueError(f"{name} must be a full Hugging Face model commit SHA.")
+        return revision.lower()
 
     @field_validator("cors_origins")
     @classmethod
@@ -95,14 +128,17 @@ class Settings(BaseSettings):
             return self
 
         problems = []
-        if self.jwt_secret == "change-me":
-            problems.append("JWT_SECRET is still the default, so anyone can forge tokens")
+        if len(self.jwt_secret) < 32 or self.jwt_secret.startswith("change-me"):
+            problems.append("JWT_SECRET must be a random secret of at least 32 characters")
         if "*" in self.cors_origin_list:
             problems.append("CORS_ORIGINS contains '*'; list your real frontend origin")
+        if self.is_sqlite or self.vector_store != "qdrant":
+            problems.append("Configure PostgreSQL and set VECTOR_STORE=qdrant")
+        if not self.redis_url:
+            problems.append("Set REDIS_URL to enforce rate limits and token revocation")
         if problems:
             raise ValueError(
-                "Refusing to start with APP_ENV=production:\n  - "
-                + "\n  - ".join(problems)
+                "Refusing to start with APP_ENV=production:\n  - " + "\n  - ".join(problems)
             )
         return self
 
@@ -134,7 +170,7 @@ class Settings(BaseSettings):
 
     @property
     def upload_path(self) -> Path:
-        """Absolute staging directory for in-flight uploads."""
+        """Absolute directory for private files and upload staging."""
         path = Path(self.upload_dir)
         if not path.is_absolute():
             path = _BACKEND_DIR / path
@@ -148,11 +184,9 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return self.app_env.lower() in {"production", "prod"}
 
-
-@lru_cache
-def get_settings() -> Settings:
-    """Cached singleton so `.env` is parsed once per process."""
-    return Settings()
+    @property
+    def user_storage_quota_bytes(self) -> int:
+        return self.user_storage_quota_mb * 1024 * 1024
 
 
-settings = get_settings()
+settings = Settings()

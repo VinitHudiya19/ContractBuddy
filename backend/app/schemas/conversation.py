@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.enums import MessageRole
 
@@ -42,21 +42,33 @@ class CitationPublic(BaseModel):
     filename: str
     page: int | None
     snippet: str
+    chunk_id: str | None = None
+    section: str | None = None
+    clause_number: str | None = None
+    page_end: int | None = None
 
 
 class MessagePublic(BaseModel):
     id: UUID
     role: MessageRole
     content: str
-    citations: list[dict] | None
+    citations: list[CitationPublic] | None
     created_at: datetime
 
     model_config = {"from_attributes": True}
 
 
 class AskRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=4000)
+    question: str = Field(min_length=1, max_length=2000)
     stream: bool = True
+
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, v: str) -> str:
+        trimmed = v.strip()
+        if not trimmed:
+            raise ValueError("Question cannot be empty or whitespace only.")
+        return trimmed
 
 
 class AskResponse(BaseModel):

@@ -6,6 +6,7 @@ HTTP status. The handler in `middleware/error_handler.py` turns any `AppError`
 into `{"error": {"code", "message", "request_id"}}`, so every endpoint fails in
 the same shape.
 """
+
 from __future__ import annotations
 
 
@@ -16,11 +17,9 @@ class AppError(Exception):
     status_code: int = 500
     message: str = "An unexpected error occurred."
 
-    def __init__(self, message: str | None = None, *, code: str | None = None):
+    def __init__(self, message: str | None = None):
         if message is not None:
             self.message = message
-        if code is not None:
-            self.code = code
         super().__init__(self.message)
 
 
@@ -35,12 +34,6 @@ class InvalidTokenError(AppError):
     code = "INVALID_TOKEN"
     status_code = 401
     message = "Token is invalid or expired."
-
-
-class UnauthorizedAccessError(AppError):
-    code = "UNAUTHORIZED_ACCESS"
-    status_code = 403
-    message = "You do not have permission to access this resource."
 
 
 class InactiveUserError(AppError):
@@ -91,10 +84,22 @@ class FileTooLargeError(AppError):
     message = "Uploaded file exceeds the maximum allowed size."
 
 
+class StorageQuotaExceededError(AppError):
+    code = "STORAGE_QUOTA_EXCEEDED"
+    status_code = 413
+    message = "Account storage quota exceeded. Delete existing documents to upload more."
+
+
 class DocumentNotReadyError(AppError):
     code = "DOCUMENT_NOT_READY"
     status_code = 409
     message = "Document is still processing and cannot be queried yet."
+
+
+class DocumentInUseError(AppError):
+    code = "DOCUMENT_IN_USE"
+    status_code = 409
+    message = "Delete the linked Clause Analysis reports before deleting this document."
 
 
 # ---- Infra / providers ----
@@ -128,4 +133,3 @@ class ServiceUnavailableError(AppError):
     code = "SERVICE_UNAVAILABLE"
     status_code = 503
     message = "A required backend service is unavailable."
-

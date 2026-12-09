@@ -4,6 +4,8 @@ ORM models for Conversations and Messages.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import TYPE_CHECKING
+from uuid import UUID
 
 from sqlalchemy import (
     DateTime,
@@ -19,15 +21,18 @@ from app.db.session import Base
 from app.models.enums import MessageRole
 from app.models.types import GUID, JSONBType, UUIDArray, new_uuid
 
+if TYPE_CHECKING:
+    from app.models.user import User
+
 
 class Conversation(Base):
     __tablename__ = "conversations"
 
-    id: Mapped[GUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
-    user_id: Mapped[GUID] = mapped_column(
+    id: Mapped[UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    user_id: Mapped[UUID] = mapped_column(
         GUID(), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
-    document_scope: Mapped[list | None] = mapped_column(UUIDArray(), nullable=True)
+    document_scope: Mapped[list[UUID] | None] = mapped_column(UUIDArray(), nullable=True)
     title: Mapped[str] = mapped_column(String(200), default="New conversation", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -39,7 +44,7 @@ class Conversation(Base):
         nullable=False,
     )
 
-    user: Mapped[User] = relationship(back_populates="conversations")  # noqa: F821
+    user: Mapped[User] = relationship(back_populates="conversations")
     messages: Mapped[list[Message]] = relationship(
         back_populates="conversation",
         cascade="all, delete-orphan",
@@ -50,15 +55,15 @@ class Conversation(Base):
 class Message(Base):
     __tablename__ = "messages"
 
-    id: Mapped[GUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
-    conversation_id: Mapped[GUID] = mapped_column(
+    id: Mapped[UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    conversation_id: Mapped[UUID] = mapped_column(
         GUID(), ForeignKey("conversations.id", ondelete="CASCADE"), index=True, nullable=False
     )
     role: Mapped[MessageRole] = mapped_column(
         Enum(MessageRole, name="message_role"), nullable=False
     )
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    citations: Mapped[list | None] = mapped_column(JSONBType(), nullable=True)
+    citations: Mapped[list[dict] | None] = mapped_column(JSONBType(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

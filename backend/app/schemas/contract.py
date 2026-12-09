@@ -5,6 +5,7 @@ The list-valued analysis fields are stored as JSON text (so the same schema
 works on SQLite and Postgres) but are exposed to the API as real arrays, so the
 frontend should never have to `JSON.parse` a field out of a JSON response.
 """
+
 from __future__ import annotations
 
 import json
@@ -12,41 +13,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-
-
-class ContractCreate(BaseModel):
-    """Payload for creating/uploading a contract with optional metadata."""
-
-    title: str = Field(..., description="Human readable contract title")
-    contract_number: str | None = Field(None, description="Unique contract identifier")
-    owner: str | None = None
-    department: str | None = None
-    vendor: str | None = None
-    client: str | None = None
-    value: float | None = None
-    currency: str | None = "USD"
-    effective_date: str | None = None
-    expiry_date: str | None = None
-    renewal_date: str | None = None
-    priority: str | None = "Medium"
-
-
-class ContractUpdate(BaseModel):
-    """Payload for updating contract metadata."""
-
-    title: str | None = None
-    status: str | None = None
-    owner: str | None = None
-    department: str | None = None
-    vendor: str | None = None
-    client: str | None = None
-    value: float | None = None
-    currency: str | None = None
-    effective_date: str | None = None
-    expiry_date: str | None = None
-    renewal_date: str | None = None
-    priority: str | None = None
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 class ContractResponse(BaseModel):

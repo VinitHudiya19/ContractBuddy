@@ -7,12 +7,15 @@ one, so replaying an old refresh token is rejected.
 Logout revokes the user's refresh tokens and, if Redis is up, blacklists the
 access token's `jti` until it would have expired anyway.
 """
+
 from __future__ import annotations
 
 import time
 
+from anyio import to_thread
 from fastapi import APIRouter, Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -34,6 +37,7 @@ from app.core.security import (
 from app.db.redis_client import get_redis
 from app.db.session import get_db
 from app.dependencies.auth import get_current_user
+from app.dependencies.rate_limit import auth_rate_limit
 from app.models.user import User
 from app.repositories.user_repo import UserRepository
 from app.schemas.auth import (
@@ -62,25 +66,33 @@ async def _issue_tokens(repo: UserRepository, user: User) -> TokenResponse:
     )
 
 
-@router.post("/register", response_model=UserPublic, status_code=201)
+@router.post(
+    "/register", response_model=UserPublic, status_code=201, dependencies=[Depends(auth_rate_limit)]
+)
 async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)) -> UserPublic:
     repo = UserRepository(db)
     if await repo.get_by_email(body.email):
         raise UserAlreadyExistsError()
-    user = await repo.create(
-        email=body.email,
-        hashed_password=hash_password(body.password),
-        full_name=body.full_name,
-    )
-    await db.commit()
+    password_hash = await to_thread.run_sync(hash_password, body.password)
+    try:
+        user = await repo.create(
+            email=body.email,
+            hashed_password=password_hash,
+            full_name=body.full_name.strip(),
+        )
+        await db.commit()
+    except IntegrityError as exc:
+        raise UserAlreadyExistsError() from exc
     return UserPublic.model_validate(user)
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post("/login", response_model=TokenResponse, dependencies=[Depends(auth_rate_limit)])
 async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
     repo = UserRepository(db)
     user = await repo.get_by_email(body.email)
-    if user is None or not verify_password(body.password, user.hashed_password):
+    if user is None or not await to_thread.run_sync(
+        verify_password, body.password, user.hashed_password
+    ):
         raise AuthenticationError("Invalid email or password.")
     if not user.is_active:
         raise InactiveUserError()
@@ -89,7 +101,7 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> Token
     return tokens
 
 
-@router.post("/refresh", response_model=TokenResponse)
+@router.post("/refresh", response_model=TokenResponse, dependencies=[Depends(auth_rate_limit)])
 async def refresh(body: RefreshRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
     repo = UserRepository(db)
     rt = await repo.get_refresh_token(body.refresh_token)
@@ -102,7 +114,8 @@ async def refresh(body: RefreshRequest, db: AsyncSession = Depends(get_db)) -> T
         raise InvalidTokenError("Account is unavailable.")
 
     # Rotate: revoke the presented token, issue a fresh pair.
-    await repo.revoke_refresh_token(rt)
+    if not await repo.revoke_refresh_token(rt):
+        raise InvalidTokenError("Refresh token is invalid or expired.")
     tokens = await _issue_tokens(repo, user)
     await db.commit()
     return tokens
@@ -114,16 +127,13 @@ async def logout(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    # Revoke the refresh tokens first. This is the part that has to happen:
-    # without it, logout leaves tokens that can still mint new access tokens.
+    # Persist refresh-token revocation before contacting Redis.
     repo = UserRepository(db)
     await repo.revoke_all_for_user(user.id)
     await db.commit()
 
-    # Then blacklist this access token's jti until it would expire anyway.
-    # Best-effort: with no Redis the access token stays valid for its last few
-    # minutes, which is why the refresh revocation above comes first.
-    if credentials and credentials.credentials:
+    # Without Redis, the current access token remains valid until expiry.
+    if settings.redis_url and credentials and credentials.credentials:
         payload = decode_access_token(credentials.credentials)
         jti = payload.get("jti")
         ttl = max(1, int(payload.get("exp", 0) - time.time()))
@@ -133,5 +143,5 @@ async def logout(
             except Exception as exc:  # noqa: BLE001 (Redis is optional)
                 logger.warning(
                     "could not blacklist token on logout",
-                    extra={"error": f"{type(exc).__name__}: {exc}"},
+                    extra={"error_type": type(exc).__name__},
                 )

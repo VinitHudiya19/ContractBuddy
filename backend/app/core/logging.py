@@ -1,11 +1,5 @@
-"""
-Structured JSON logging.
+"""JSON logs with the request ID attached when available."""
 
-Every log line is a single JSON object so it can be shipped to any log
-aggregator as-is. A `request_id` contextvar is bound per-request by the
-telemetry middleware and automatically included on every line emitted while
-handling that request. It is the id that shows up in error responses.
-"""
 from __future__ import annotations
 
 import contextvars
@@ -14,7 +8,6 @@ import logging
 import sys
 from datetime import UTC, datetime
 
-# Per-request correlation id, set by telemetry middleware.
 request_id_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "request_id", default=None
 )
@@ -34,7 +27,6 @@ class JsonFormatter(logging.Formatter):
         if rid:
             payload["request_id"] = rid
 
-        # Attach any structured extras passed via logger.info(..., extra={...}).
         for key, value in record.__dict__.items():
             if key in _RESERVED or key.startswith("_"):
                 continue
@@ -47,10 +39,28 @@ class JsonFormatter(logging.Formatter):
 
 
 _RESERVED = {
-    "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
-    "module", "exc_info", "exc_text", "stack_info", "lineno", "funcName",
-    "created", "msecs", "relativeCreated", "thread", "threadName",
-    "processName", "process", "message", "taskName",
+    "name",
+    "msg",
+    "args",
+    "levelname",
+    "levelno",
+    "pathname",
+    "filename",
+    "module",
+    "exc_info",
+    "exc_text",
+    "stack_info",
+    "lineno",
+    "funcName",
+    "created",
+    "msecs",
+    "relativeCreated",
+    "thread",
+    "threadName",
+    "processName",
+    "process",
+    "message",
+    "taskName",
 }
 
 
@@ -67,7 +77,6 @@ def configure_logging(level: str = "INFO") -> None:
     handler.setFormatter(JsonFormatter())
     root.addHandler(handler)
 
-    # Quiet noisy libraries; let our app logger speak.
     for noisy in ("uvicorn.access", "httpx", "httpcore", "sentence_transformers"):
         logging.getLogger(noisy).setLevel("WARNING")
 

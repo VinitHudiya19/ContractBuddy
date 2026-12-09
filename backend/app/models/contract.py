@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import DateTime, Enum, Float, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -13,7 +14,7 @@ from app.models.types import GUID, new_uuid
 class Contract(Base):
     __tablename__ = "contracts"
 
-    id: Mapped[GUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    id: Mapped[UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[ContractStatus] = mapped_column(
@@ -25,7 +26,9 @@ class Contract(Base):
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), onupdate=func.now(), nullable=True
     )
-    organization_id: Mapped[GUID] = mapped_column(GUID(), nullable=False)
+    organization_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
 
     # --- Extended Contract Metadata ---
     contract_number: Mapped[str | None] = mapped_column(String(50), nullable=True)
@@ -62,12 +65,15 @@ class Contract(Base):
 class ContractVersion(Base):
     __tablename__ = "contract_versions"
 
-    id: Mapped[GUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
-    contract_id: Mapped[GUID] = mapped_column(
-        GUID(), ForeignKey("contracts.id", ondelete="CASCADE"), nullable=False
+    id: Mapped[UUID] = mapped_column(GUID(), primary_key=True, default=new_uuid)
+    contract_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("contracts.id", ondelete="CASCADE"), index=True, nullable=False
     )
     version_number: Mapped[str] = mapped_column(String, nullable=False, default="1.0")
     file_path: Mapped[str] = mapped_column(String, nullable=False)
+    document_id: Mapped[UUID | None] = mapped_column(
+        GUID(), ForeignKey("documents.id", name="fk_contract_versions_document_id"), index=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

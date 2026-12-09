@@ -1,159 +1,45 @@
-"""
-Two vector stores behind one interface, so retrieval and ingestion don't care
-which is running.
+"""Select Qdrant or the local SQL fallback and identify compatible indexes."""
 
-QdrantVectorStore is the real one: a proper ANN index, with the user_id filter
-applied inside the search request.
-
-SqlVectorStore keeps vectors in a table next to the chunks and compares them
-with a NumPy dot product. That is O(n) per query, so it does not scale, but it
-means you can clone the repo and run it without Docker or a vector database.
-
-VECTOR_STORE=auto (the default) checks Qdrant once at startup and falls back
-to the SQL store when it is not reachable.
-"""
 from __future__ import annotations
 
+import json
 import struct
-from abc import ABC, abstractmethod
+from hashlib import sha256
 from uuid import UUID
 
 from sqlalchemy import delete, select
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.db.session import AsyncSessionLocal
+from app.db.qdrant_client import QdrantVectorStore
+from app.db.session import AsyncSessionLocal, Base, engine
+from app.models.document import ChunkVector
 
 logger = get_logger(__name__)
-
-_store: VectorStore | None = None
 
 
 def _pack(vector: list[float]) -> bytes:
     return struct.pack(f"<{len(vector)}f", *vector)
 
 
-def _unpack(blob: bytes) -> list[float]:
-    return list(struct.unpack(f"<{len(blob) // 4}f", blob))
-
-
-class VectorStore(ABC):
-    """Interface both backends implement."""
-
-    name: str = "base"
-
-    @abstractmethod
-    async def ensure_ready(self) -> None:
-        """Create whatever the backend needs. Must be idempotent."""
-
-    @abstractmethod
-    async def upsert(self, points: list[dict]) -> None:
-        """Insert/replace points: {id, vector, payload{user_id, document_id, chunk_id, ...}}."""
-
-    @abstractmethod
-    async def search(
-        self,
-        *,
-        query_vector: list[float],
-        user_id: UUID,
-        document_ids: list[UUID] | None,
-        top_k: int,
-    ) -> list[dict]:
-        """Top-k nearest chunks, always scoped to one user."""
-
-    @abstractmethod
-    async def delete_by_document(self, document_id: UUID) -> None:
-        """Drop every vector belonging to a document."""
-
-    @abstractmethod
-    async def health_check(self) -> bool:
-        ...
-
-    async def close(self) -> None:
-        return None
-
-
-class QdrantVectorStore(VectorStore):
-    name = "qdrant"
-
-    async def ensure_ready(self) -> None:
-        from app.db import qdrant_client
-
-        await qdrant_client.ensure_collection()
-
-    async def upsert(self, points: list[dict]) -> None:
-        from app.db import qdrant_client
-
-        await qdrant_client.upsert_chunks(points)
-
-    async def search(
-        self,
-        *,
-        query_vector: list[float],
-        user_id: UUID,
-        document_ids: list[UUID] | None,
-        top_k: int,
-    ) -> list[dict]:
-        from app.db import qdrant_client
-
-        return await qdrant_client.search(
-            query_vector=query_vector,
-            user_id=user_id,
-            document_ids=document_ids,
-            top_k=top_k,
-        )
-
-    async def delete_by_document(self, document_id: UUID) -> None:
-        from app.db import qdrant_client
-
-        await qdrant_client.delete_by_document(document_id)
-
-    async def health_check(self) -> bool:
-        from app.db import qdrant_client
-
-        return await qdrant_client.health_check()
-
-    async def close(self) -> None:
-        from app.db import qdrant_client
-
-        await qdrant_client.close_qdrant()
-
-
-class SqlVectorStore(VectorStore):
-    """
-    Brute-force store backed by the main database.
-
-    Embeddings are L2-normalised by the embedding provider, so cosine
-    similarity reduces to a plain dot product and the whole search is one
-    matrix multiply over the rows the tenant filter already narrowed down.
-
-    Note: writes use their own session (the interface is shared with Qdrant,
-    which has no notion of one). Callers must therefore not hold an uncommitted
-    write transaction while calling in. On SQLite that deadlocks against
-    itself. Commit first, or call before starting the write.
-    """
+class SqlVectorStore:
+    """Search normalized vectors in SQL using a dot product."""
 
     name = "sql"
 
     async def ensure_ready(self) -> None:
-        from app.db.session import Base, engine
-        from app.models.document import ChunkVector  # noqa: F401 (registers the table)
-
         async with engine.begin() as conn:
             await conn.run_sync(
-                Base.metadata.create_all, tables=[ChunkVector.__table__]
+                Base.metadata.create_all, tables=[Base.metadata.tables["chunk_vectors"]]
             )
 
     async def upsert(self, points: list[dict]) -> None:
         if not points:
             return
-        from app.models.document import ChunkVector
-
+        # SQLite callers must commit their write transaction before this one opens.
         async with AsyncSessionLocal() as session:
             point_ids = [UUID(str(p["id"])) for p in points]
-            await session.execute(
-                delete(ChunkVector).where(ChunkVector.point_id.in_(point_ids))
-            )
+            await session.execute(delete(ChunkVector).where(ChunkVector.point_id.in_(point_ids)))
             for point in points:
                 payload = point["payload"]
                 session.add(
@@ -163,7 +49,6 @@ class SqlVectorStore(VectorStore):
                         user_id=UUID(str(payload["user_id"])),
                         document_id=UUID(str(payload["document_id"])),
                         page_number=payload.get("page_number"),
-                        content_preview=payload.get("content_preview", ""),
                         vector=_pack(point["vector"]),
                     )
                 )
@@ -176,18 +61,22 @@ class SqlVectorStore(VectorStore):
         user_id: UUID,
         document_ids: list[UUID] | None,
         top_k: int,
-    ) -> list[dict]:
+    ) -> list[str]:
+        if document_ids == [] or not query_vector:
+            return []
+
         import numpy as np
 
-        from app.models.document import ChunkVector
-
         async with AsyncSessionLocal() as session:
-            # Filter by user first, so only their own rows ever get scored.
-            stmt = select(ChunkVector).where(ChunkVector.user_id == user_id)
+            stmt = select(ChunkVector.chunk_id, ChunkVector.vector).where(
+                ChunkVector.user_id == user_id
+            )
             if document_ids:
                 stmt = stmt.where(ChunkVector.document_id.in_(document_ids))
-            rows = (await session.execute(stmt)).scalars().all()
+            rows = (await session.execute(stmt)).all()
 
+        expected_bytes = len(query_vector) * 4
+        rows = [row for row in rows if len(row.vector) == expected_bytes]
         if not rows:
             return []
 
@@ -196,47 +85,30 @@ class SqlVectorStore(VectorStore):
         if norm:
             query = query / norm
 
-        matrix = np.frombuffer(b"".join(r.vector for r in rows), dtype=np.float32)
-        matrix = matrix.reshape(len(rows), -1)
-        if matrix.shape[1] != query.shape[0]:
-            logger.error(
-                "embedding dimension mismatch, reindex after changing models",
-                extra={"stored_dim": int(matrix.shape[1]), "query_dim": int(query.shape[0])},
-            )
-            return []
+        values = np.frombuffer(b"".join(r.vector for r in rows), dtype=np.float32)
+        matrix = values.reshape(len(rows), len(query_vector))
 
         scores = matrix @ query
         best = np.argsort(-scores)[:top_k]
-        return [
-            {
-                "chunk_id": str(rows[i].chunk_id),
-                "document_id": str(rows[i].document_id),
-                "page_number": rows[i].page_number,
-                "content_preview": rows[i].content_preview or "",
-                "score": float(scores[i]),
-            }
-            for i in best
-        ]
+        return [str(rows[i].chunk_id) for i in best]
 
     async def delete_by_document(self, document_id: UUID) -> None:
-        from app.models.document import ChunkVector
-
         async with AsyncSessionLocal() as session:
-            await session.execute(
-                delete(ChunkVector).where(ChunkVector.document_id == document_id)
-            )
+            await session.execute(delete(ChunkVector).where(ChunkVector.document_id == document_id))
             await session.commit()
 
     async def health_check(self) -> bool:
         try:
-            from app.models.document import ChunkVector
-
             async with AsyncSessionLocal() as session:
                 await session.execute(select(ChunkVector.point_id).limit(1))
             return True
         except Exception as exc:
-            logger.error("sql vector store unhealthy", extra={"error": str(exc)})
+            logger.error("sql vector store unhealthy", extra={"error_type": type(exc).__name__})
             return False
+
+
+VectorStore = QdrantVectorStore | SqlVectorStore
+_store: VectorStore | None = None
 
 
 async def init_vector_store() -> VectorStore:
@@ -247,21 +119,24 @@ async def init_vector_store() -> VectorStore:
     stays fully functional whether or not the docker-compose stack is running.
     """
     global _store
-    mode = settings.vector_store.lower()
+    mode = settings.vector_store
 
     if mode in ("qdrant", "auto"):
-        candidate = QdrantVectorStore()
+        candidate = None
         try:
+            candidate = QdrantVectorStore()
             await candidate.ensure_ready()
             _store = candidate
             logger.info("vector store ready", extra={"backend": "qdrant"})
             return _store
         except Exception as exc:
+            if candidate is not None:
+                await candidate.close()
             if mode == "qdrant":
                 raise
             logger.warning(
-                "qdrant unreachable, using built-in SQL vector store",
-                extra={"error": f"{type(exc).__name__}: {exc}"},
+                "qdrant unavailable, using built-in SQL vector store",
+                extra={"error_type": type(exc).__name__},
             )
 
     _store = SqlVectorStore()
@@ -280,6 +155,24 @@ def get_vector_store() -> VectorStore:
 
 async def close_vector_store() -> None:
     global _store
-    if _store is not None:
+    if isinstance(_store, QdrantVectorStore):
         await _store.close()
-        _store = None
+    _store = None
+
+
+def vector_destination() -> str:
+    name = get_vector_store().name
+    target = [name]
+    if name == "qdrant":
+        target.extend([settings.qdrant_url, settings.qdrant_collection])
+    return sha256(json.dumps(target).encode()).hexdigest()
+
+
+def index_signature() -> str:
+    key = [
+        vector_destination(),
+        settings.local_embed_model,
+        settings.local_embed_revision,
+        settings.embedding_dim,
+    ]
+    return sha256(json.dumps(key).encode()).hexdigest()

@@ -44,9 +44,7 @@ desktop.ini
 *.bak
 *.tmp
 
-# ---- Editor / IDE config ----
-.idea/
-.vscode/
+# ---- Local agent and editor files ----
 .claude/
 *.swp
 *.swo

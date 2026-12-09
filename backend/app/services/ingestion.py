@@ -1,152 +1,220 @@
-"""
-Document ingestion. Runs in a background task after the upload responds.
+import asyncio
+from uuid import UUID, uuid5
 
-parse -> chunk -> save chunk rows -> embed -> store vectors
-
-The document status goes processing -> ready, or failed with a reason. It is
-also written to Redis so the frontend can poll status without hitting the
-database every time. If any stage throws, the document is marked failed instead
-of being left stuck on processing forever. A crash takes the task down before it
-can do that, so `services.recovery` clears the leftovers on the next startup.
-"""
-from __future__ import annotations
-
-from pathlib import Path
-from uuid import UUID
+from sqlalchemy import delete, select, text, tuple_
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.core.config import settings
+from app.core.exceptions import UnsupportedFileTypeError, ValidationError
 from app.core.logging import get_logger
-from app.db.redis_client import get_redis
-from app.db.session import AsyncSessionLocal
-from app.db.vector_store import get_vector_store
+from app.db.session import AsyncSessionLocal, engine
+from app.db.vector_store import get_vector_store, index_signature, vector_destination
 from app.models.document import Document, DocumentChunk
 from app.models.enums import DocumentStatus
 from app.providers.factory import get_embedder
-from app.services.chunking import chunk_pages
+from app.services.chunking import chunk_blocks, chunk_signature
 from app.services.parsing import parse_document
+from app.services.uploads import original_path
 
 logger = get_logger(__name__)
-
 _EMBED_BATCH = 64
-_PREVIEW_CHARS = 200
+_sqlite_worker = asyncio.Lock()
+_PENDING = (DocumentStatus.queued, DocumentStatus.processing)
+_MISSING_SOURCE = "Processing was interrupted and the original is missing. Upload a fresh copy."
+_INDEX_FAILED = "Indexing could not finish. Try again from the document library."
 
 
-async def set_live_status(document_id: UUID, status: str) -> None:
-    """Mirror processing status into Redis for cheap polling (1h TTL)."""
-    try:
-        await get_redis().setex(f"doc_status:{document_id}", 3600, status)
-    except Exception as exc:  # noqa: BLE001 (status cache is best-effort)
-        logger.warning("doc status mirror failed", extra={"error": str(exc)})
+async def _write_index(document: Document, chunks: list[DocumentChunk]) -> None:
+    store = get_vector_store()
+    await store.delete_by_document(document.id)
+    embedder = get_embedder()
+    for start in range(0, len(chunks), _EMBED_BATCH):
+        batch = chunks[start : start + _EMBED_BATCH]
+        vectors = await embedder.embed([chunk.content for chunk in batch])
+        if any(len(vector) != settings.embedding_dim for vector in vectors):
+            raise ValueError("Embedding provider returned an unexpected vector size.")
+        await store.upsert(
+            [
+                {
+                    "id": str(chunk.qdrant_point_id),
+                    "vector": vector,
+                    "payload": {
+                        "user_id": str(document.user_id),
+                        "document_id": str(document.id),
+                        "chunk_id": str(chunk.id),
+                        "chunk_index": chunk.chunk_index,
+                        "page_number": chunk.page_number,
+                        "section": chunk.section,
+                        "clause_number": chunk.clause_number,
+                        "page_end": chunk.page_end,
+                    },
+                }
+                for chunk, vector in zip(batch, vectors, strict=True)
+            ]
+        )
 
 
-async def ingest_document(document_id: UUID, file_path: str) -> None:
-    """
-    Full ingestion for one document. Opens its own DB session because it runs
-    outside the request lifecycle (BackgroundTasks).
-    """
+async def _index_document(document_id: UUID, lock: AsyncConnection | None) -> bool:
     async with AsyncSessionLocal() as session:
         document = await session.get(Document, document_id)
-        if document is None:
-            logger.error("ingest: document vanished", extra={"document_id": str(document_id)})
-            return
+        if document is None or document.status not in _PENDING:
+            return False
 
-        try:
-            await set_live_status(document_id, "processing")
-
-            pages, page_count = parse_document(Path(file_path), document.file_type)
-            if not pages:
-                raise ValueError("No extractable text found in the document.")
-
-            chunks = chunk_pages(pages)
-            if not chunks:
-                raise ValueError("Document produced no usable chunks.")
-
-            # Persist chunks early. content_tsv is generated on Postgres;
-            # committing here releases the write lock before starting heavy
-            # embedding computation and vector upserts.
-            chunk_rows: list[DocumentChunk] = []
-            for c in chunks:
-                row = DocumentChunk(
-                    document_id=document.id,
-                    user_id=document.user_id,
-                    chunk_index=c.index,
-                    content=c.content,
-                    token_count=c.token_count,
-                    page_number=c.page_number,
-                )
-                session.add(row)
-                chunk_rows.append(row)
-            await session.commit()
-
-            # Snapshot points in memory to avoid holding lazy-loaded ORM state
-            # across asynchronous model inference and Qdrant network calls.
-            points = [
-                {
-                    "id": str(row.qdrant_point_id),
-                    "chunk_id": str(row.id),
-                    "content": row.content,
-                    "page_number": row.page_number,
-                }
-                for row in chunk_rows
-            ]
-            user_id, doc_id = str(document.user_id), str(document.id)
-
-            embedder = get_embedder()
-            for i in range(0, len(points), _EMBED_BATCH):
-                batch = points[i : i + _EMBED_BATCH]
-                vectors = await embedder.embed([p["content"] for p in batch])
-                await get_vector_store().upsert(
-                    [
-                        {
-                            "id": p["id"],
-                            "vector": vector,
-                            "payload": {
-                                "user_id": user_id,
-                                "document_id": doc_id,
-                                "chunk_id": p["chunk_id"],
-                                "page_number": p["page_number"],
-                                "content_preview": p["content"][:_PREVIEW_CHARS],
-                            },
-                        }
-                        for p, vector in zip(batch, vectors, strict=True)
-                    ]
-                )
-
-            document.status = DocumentStatus.ready
-            document.page_count = page_count
-            document.chunk_count = len(chunk_rows)
-            document.error_reason = None
-            await session.commit()
-            await set_live_status(document_id, "ready")
-            logger.info(
-                "document ingested",
-                extra={"document_id": str(document_id), "chunks": len(chunk_rows)},
+        path = original_path(document.id, document.file_type)
+        use_original = path.is_file() and (
+            not document.chunk_count or document.chunk_signature != chunk_signature()
+        )
+        if document.retry_count >= document.max_retries or (
+            not use_original and not document.chunk_count
+        ):
+            document.status = DocumentStatus.failed
+            document.error_reason = (
+                _INDEX_FAILED if document.retry_count >= document.max_retries else _MISSING_SOURCE
             )
+            await session.commit()
+            return True
 
-        except Exception as exc:  # noqa: BLE001 (any failure means failed status)
+        document.status = DocumentStatus.processing
+        document.error_reason = None
+        first_attempt = document.retry_count + 1
+        document.retry_count = first_attempt
+        await session.commit()
+        try:
+            if not use_original:
+                chunks = list(
+                    (
+                        await session.scalars(
+                            select(DocumentChunk)
+                            .where(DocumentChunk.document_id == document_id)
+                            .order_by(DocumentChunk.chunk_index)
+                        )
+                    ).all()
+                )
+                page_count = document.page_count
+                if not chunks:
+                    raise ValidationError("There are no saved passages to reindex.")
+            else:
+                blocks, page_count = await asyncio.to_thread(
+                    parse_document, path, document.file_type
+                )
+                signature = chunk_signature()
+                chunks = [
+                    DocumentChunk(
+                        id=uuid5(document.id, f"chunk:{signature}:{chunk.index}"),
+                        qdrant_point_id=uuid5(document.id, f"vector:{signature}:{chunk.index}"),
+                        document_id=document.id,
+                        user_id=document.user_id,
+                        chunk_index=chunk.index,
+                        content=chunk.content,
+                        token_count=chunk.token_count,
+                        page_number=chunk.page_number,
+                        section=chunk.section,
+                        clause_number=chunk.clause_number,
+                        page_breaks=chunk.page_breaks,
+                    )
+                    for chunk in chunk_blocks(blocks)
+                ]
+                if not chunks:
+                    raise ValidationError("The document has no passages to index.")
+                await session.execute(
+                    delete(DocumentChunk).where(DocumentChunk.document_id == document_id)
+                )
+                session.add_all(chunks)
+                document.chunk_signature = signature
+            document.page_count = page_count
+            document.chunk_count = len(chunks)
+            document.index_destination = vector_destination()
+            await session.commit()
+        except (ValidationError, UnsupportedFileTypeError) as exc:
             await session.rollback()
-            # Re-fetch on the fresh transaction so the status update sticks.
             document = await session.get(Document, document_id)
             if document is not None:
                 document.status = DocumentStatus.failed
-                document.error_reason = str(exc)[:2000]
+                document.error_reason = exc.message
                 await session.commit()
-            await set_live_status(document_id, "failed")
-            logger.error(
-                "document ingestion failed",
-                extra={"document_id": str(document_id)},
-                exc_info=exc,
-            )
-        finally:
-            # The chunks are the system of record, so the raw file is not kept.
+            return True
+
+        for attempt in range(first_attempt, document.max_retries + 1):
+            if attempt != first_attempt:
+                document.retry_count = attempt
+                await session.commit()
+            if lock is not None:
+                await lock.execute(text("SELECT 1"))
             try:
-                Path(file_path).unlink(missing_ok=True)
-            except OSError:
-                pass
+                await _write_index(document, chunks)
+            except Exception as exc:
+                logger.warning(
+                    "index write failed",
+                    extra={
+                        "document_id": str(document_id),
+                        "attempt": attempt,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                if attempt == document.max_retries:
+                    document.status = DocumentStatus.failed
+                    document.error_reason = _INDEX_FAILED
+                    await session.commit()
+                    return True
+                await asyncio.sleep(min(2 ** (attempt - 1), 10))
+            else:
+                if lock is not None:
+                    await lock.execute(text("SELECT 1"))
+                document.retry_count = attempt - 1
+                document.index_signature = index_signature()
+                document.status = DocumentStatus.ready
+                document.error_reason = None
+                await session.commit()
+                return True
+        return False
 
 
-def upload_dir() -> Path:
-    """Staging directory for in-flight uploads (absolute, created on demand)."""
-    path = settings.upload_path
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+async def process_document(document_id: UUID) -> bool:
+    if settings.is_sqlite:
+        async with _sqlite_worker:
+            return await _index_document(document_id, None)
+
+    # A separate transaction holds the claim across commits on the indexing session.
+    # PostgreSQL releases the lock when this connection closes.
+    key = int.from_bytes(document_id.bytes[:8], "big", signed=True)
+    async with engine.begin() as lock:
+        claimed = await lock.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key})
+        if not claimed:
+            return False
+        return await _index_document(document_id, lock)
+
+
+async def _process_next_document() -> bool:
+    query = (
+        select(Document.uploaded_at, Document.id)
+        .where(Document.status.in_(_PENDING))
+        .order_by(Document.uploaded_at, Document.id)
+        .limit(32)
+    )
+    page = query
+    while True:
+        async with AsyncSessionLocal() as session:
+            candidates = (await session.execute(page)).tuples().all()
+        for _, document_id in candidates:
+            try:
+                if await process_document(document_id):
+                    return True
+            except Exception as exc:
+                logger.error(
+                    "ingestion job interrupted",
+                    extra={"document_id": str(document_id), "error_type": type(exc).__name__},
+                )
+        if len(candidates) < 32:
+            return False
+        uploaded_at, document_id = candidates[-1]
+        page = query.where(tuple_(Document.uploaded_at, Document.id) > (uploaded_at, document_id))
+
+
+async def run_ingestion_worker() -> None:
+    while True:
+        try:
+            if await _process_next_document():
+                continue
+        except Exception as exc:
+            logger.warning("ingestion poll failed", extra={"error_type": type(exc).__name__})
+        await asyncio.sleep(1)

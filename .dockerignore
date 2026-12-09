@@ -1,6 +1,3 @@
-# Without this, COPY backend/ . drags the local .venv into the image:
-# ~1.35 GB and 41k files, built for Windows and useless in a Linux container.
-
 # ---- Virtualenvs and caches (host-built, never valid in the image) ----
 **/.venv/
 **/venv/
@@ -16,6 +13,8 @@
 # ---- Local data (the db holds password hashes, don't ship it) ----
 **/*.db
 **/*.db.*
+**/*.db-*
+**/*.db-*.*
 **/*.sqlite
 **/*.sqlite3
 **/storage/
@@ -23,27 +22,30 @@
 **/models_cache/
 
 # ---- Secrets ----
-.env
-.env.*
+**/.env
+**/.env.*
 !.env.example
-*.pem
-*.key
+**/*.pem
+**/*.key
 
 # ---- Version control, CI and editor state ----
 .git/
 .gitignore
 .gitattributes
 .github/
+.claude/
+backend/tests/
 .idea/
 .vscode/
 *.swp
 *.swo
 **/.DS_Store
 
-# ---- Frontend tooling (UI is static files, nothing to build) ----
+# ---- Local frontend outputs ----
 **/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/tests/
 
 # ---- Docs and samples, not needed at runtime ----
 *.md

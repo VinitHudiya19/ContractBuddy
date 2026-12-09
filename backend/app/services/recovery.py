@@ -1,86 +1,83 @@
-"""
-Startup recovery for ingestion that died with the process.
+import asyncio
+from time import time
+from uuid import UUID
 
-Ingestion runs as a FastAPI BackgroundTask, so it lives and dies with the
-server. An exception inside `ingest_document` marks the document failed, but a
-crash, a restart or a deploy kills the task with no chance to do that, leaving
-the row on `processing` forever and the UI spinning on a document that will
-never finish.
-
-Nothing can be mid-ingest during startup, so anything still marked `processing`
-when we boot is a casualty of the previous process: mark it failed with a reason
-the user can act on. Same for the staging directory, where a killed task never
-reached the `finally` that deletes the upload.
-
-This assumes the single-worker deployment the Dockerfile runs. Under multiple
-workers a fresh worker would clean up a sibling's in-flight work, so that setup
-needs a real queue with per-task ownership instead.
-"""
-from __future__ import annotations
-
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 
 from app.core.logging import get_logger
 from app.db.session import AsyncSessionLocal
-from app.models.document import Document
-from app.models.enums import DocumentStatus
-from app.services.ingestion import upload_dir
+from app.db.vector_store import get_vector_store, vector_destination
+from app.models.document import DocumentCleanup
+from app.models.enums import FileType
+from app.services.uploads import original_path, upload_dir
 
 logger = get_logger(__name__)
 
-INTERRUPTED_REASON = (
-    "Processing stopped when the server restarted. Please upload the file again."
-)
+
+def sweep_staging_dir() -> int:
+    removed = 0
+    cutoff = time() - 24 * 60 * 60
+    for leftover in upload_dir().glob("*.upload"):
+        try:
+            UUID(leftover.stem)
+            if leftover.stat().st_mtime >= cutoff:
+                continue
+            leftover.unlink()
+        except (ValueError, OSError):
+            continue
+        removed += 1
+    return removed
 
 
-async def recover_interrupted_ingestions() -> int:
-    """Fail every document left on `processing`. Returns how many were reset."""
+async def finish_document_cleanup(document_id: UUID) -> None:
     async with AsyncSessionLocal() as session:
-        stuck = (
+        job = await session.get(DocumentCleanup, document_id)
+    if job is None:
+        return
+
+    try:
+        original_path(document_id, FileType(job.file_type)).unlink(missing_ok=True)
+        if job.destination != vector_destination():
+            return
+        await get_vector_store().delete_by_document(document_id)
+    except Exception as exc:
+        logger.warning(
+            "document cleanup deferred",
+            extra={
+                "document_id": str(document_id),
+                "error_type": type(exc).__name__,
+            },
+        )
+        async with AsyncSessionLocal() as session:
             await session.execute(
-                select(Document.id).where(Document.status == DocumentStatus.processing)
+                update(DocumentCleanup)
+                .where(DocumentCleanup.document_id == document_id)
+                .values(queued_at=func.now())
             )
-        ).scalars().all()
+            await session.commit()
+        return
 
-        if not stuck:
-            return 0
-
+    async with AsyncSessionLocal() as session:
         await session.execute(
-            update(Document)
-            .where(Document.status == DocumentStatus.processing)
-            .values(status=DocumentStatus.failed, error_reason=INTERRUPTED_REASON)
+            delete(DocumentCleanup).where(DocumentCleanup.document_id == document_id)
         )
         await session.commit()
 
-    logger.warning(
-        "marked interrupted ingestions as failed",
-        extra={"documents": len(stuck)},
-    )
-    return len(stuck)
 
-
-def sweep_staging_dir() -> int:
-    """
-    Delete uploads the previous process left behind. Returns how many were removed.
-
-    A staged file is only reachable through the path handed to its background
-    task, so once that process is gone nothing can claim it. Retrying is not an
-    option either: the filename is a random UUID with no link back to a document
-    row, so the user has to re-upload.
-    """
-    removed = 0
-    for leftover in upload_dir().iterdir():
-        if not leftover.is_file():
-            continue
+async def retry_document_cleanup() -> None:
+    while True:
         try:
-            leftover.unlink()
-            removed += 1
-        except OSError as exc:
-            logger.warning(
-                "could not delete staged upload",
-                extra={"path": str(leftover), "error": str(exc)},
-            )
-
-    if removed:
-        logger.info("cleared staged uploads", extra={"files": removed})
-    return removed
+            async with AsyncSessionLocal() as session:
+                ids = list(
+                    await session.scalars(
+                        select(DocumentCleanup.document_id)
+                        .where(DocumentCleanup.destination == vector_destination())
+                        .order_by(DocumentCleanup.queued_at, DocumentCleanup.document_id)
+                        .limit(25)
+                    )
+                )
+            for document_id in ids:
+                await finish_document_cleanup(document_id)
+        except Exception as exc:
+            logger.warning("cleanup pass failed", extra={"error_type": type(exc).__name__})
+        await asyncio.sleep(30)

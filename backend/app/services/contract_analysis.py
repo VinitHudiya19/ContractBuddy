@@ -1,15 +1,3 @@
-"""
-Pulls structured fields out of a contract.
-
-Asks the LLM for a JSON object, then checks and converts every field before it
-goes near the database. Models do return a string where a number should be, or
-wrap the JSON in a code fence, or skip a key, so none of it can be trusted
-as-is.
-
-With no LLM (or if the JSON is unusable) it falls back to regex and keyword
-rules over the text. Either way the result carries `analysis_source`, so the UI
-can show which one produced it.
-"""
 from __future__ import annotations
 
 import json
@@ -18,7 +6,7 @@ from typing import Any
 
 from app.core.logging import get_logger
 from app.providers.factory import get_llm
-from app.providers.llm.base import LLMMessage
+from app.providers.llm.messages import document_messages
 
 logger = get_logger(__name__)
 
@@ -39,188 +27,91 @@ _EXPECTED_CLAUSES: dict[str, tuple[str, ...]] = {
     "Force Majeure": ("force majeure",),
 }
 
-_PROMPT = """You are a contract analyst. Analyse the contract below and return a single JSON object.
-
-Rules:
-- Return raw JSON only. No markdown, no code fences, no commentary.
-- Use null for anything the contract does not state. Never invent values.
-- health_score and risk_score are integers 0-100 and should sum to roughly 100.
-- Dates use YYYY-MM-DD.
-
-Schema:
-{{
-  "contract_number": string|null,
-  "owner": string|null,
-  "department": string|null,
-  "vendor": string|null,
-  "client": string|null,
-  "value": number|null,
-  "currency": string|null,
-  "effective_date": string|null,
-  "expiry_date": string|null,
-  "renewal_date": string|null,
-  "priority": "High"|"Medium"|"Low",
-  "health_score": integer,
-  "risk_score": integer,
-  "missing_clauses": [string],
-  "obligations": [string],
-  "payment_terms": string|null,
-  "parties": [string],
-  "auto_tags": [string],
-  "action_items": [string],
-  "compliance_flags": [string]
-}}
-
-Title: {title}
-
-Contract text:
-{text}"""
-
-_LIST_FIELDS = (
-    "missing_clauses",
-    "obligations",
-    "parties",
-    "auto_tags",
-    "action_items",
-    "compliance_flags",
+_FIELD_LIMITS = {
+    "contract_number": 50,
+    "owner": 120,
+    "department": 100,
+    "vendor": 150,
+    "client": 150,
+    "currency": 10,
+    "effective_date": 30,
+    "expiry_date": 30,
+    "renewal_date": 30,
+    "payment_terms": 300,
+}
+_LIST_LIMITS = {"parties": 6, "obligations": 8}
+_PROMPT = (
+    "Extract contract details from document_text as a JSON object. "
+    f"String fields: {', '.join(_FIELD_LIMITS)}. "
+    "The parties and obligations fields are arrays of strings. "
+    "Copy exact phrases from the document. Omit missing values. Return only the JSON object."
 )
-_STRING_FIELDS = (
-    "contract_number",
-    "owner",
-    "department",
-    "vendor",
-    "client",
-    "currency",
-    "effective_date",
-    "expiry_date",
-    "renewal_date",
-    "payment_terms",
-)
+
+
+def _supported_fields(raw: str, excerpt: str) -> dict[str, Any]:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        return {}
+
+    text = " ".join(excerpt.split()).casefold()
+    fields: dict[str, Any] = {}
+
+    def supported(value: object, limit: int) -> str | None:
+        if not isinstance(value, str):
+            return None
+        phrase = " ".join(value.split())
+        if phrase and len(phrase) <= limit and phrase.casefold() in text:
+            return phrase
+        return None
+
+    for field, limit in _FIELD_LIMITS.items():
+        value = supported(parsed.get(field), limit)
+        if value is not None:
+            fields[field] = value
+
+    for field, limit in _LIST_LIMITS.items():
+        values = parsed.get(field)
+        if isinstance(values, list):
+            matches = dict.fromkeys(phrase for value in values if (phrase := supported(value, 300)))
+            if matches:
+                fields[field] = list(matches)[:limit]
+
+    return fields
 
 
 async def analyze_contract(title: str, text: str = "") -> dict[str, Any]:
-    """
-    Analyse a contract. Always returns a fully-populated, type-correct dict.
-
-    `analysis_source` is "llm" or "rules" so callers can tell which engine
-    produced the numbers.
-    """
-    body = (text or "").strip()
+    body = text.strip()
+    analysis = _rule_based(title, body)
     if not body:
-        logger.info("contract analysis: no extractable text, using rules")
-        return _rule_based(title, "")
+        return analysis
 
+    llm = get_llm()
+    if llm is None:
+        return analysis
+
+    excerpt = body[:_MAX_CHARS]
     try:
-        llm = get_llm()
-        if llm.name == "extractive":
-            # The extractive fallback cannot produce JSON; don't waste the call.
-            raise RuntimeError("no generative LLM configured")
-
         result = await llm.generate(
-            [
-                LLMMessage(
-                    role="system",
-                    content=(
-                        "You extract structured data from contracts and reply "
-                        "with raw JSON only."
-                    ),
-                ),
-                LLMMessage(
-                    role="user",
-                    content=_PROMPT.format(title=title, text=body[:_MAX_CHARS]),
-                ),
-            ],
+            document_messages(_PROMPT, document_text=excerpt),
             temperature=0.0,
             max_tokens=1500,
         )
-        parsed = _parse_json(result.text)
-        if parsed is None:
-            raise ValueError("model did not return parseable JSON")
-
-        analysis = _rule_based(title, body)  # defaults for anything omitted
-        analysis.update(_coerce(parsed))
-        analysis["analysis_source"] = "llm"
-        return analysis
+        verified = _supported_fields(result, excerpt)
     except Exception as exc:
-        logger.warning(
-            "contract analysis fell back to rules",
-            extra={"error": f"{type(exc).__name__}: {exc}"},
-        )
-        return _rule_based(title, body)
+        logger.warning("contract analysis used rules", extra={"error_type": type(exc).__name__})
+        return analysis
 
-
-def _parse_json(raw: str) -> dict | None:
-    """Tolerate code fences and leading prose around the JSON object."""
-    if not raw:
-        return None
-    cleaned = re.sub(r"^\s*```(?:json)?|```\s*$", "", raw.strip(), flags=re.MULTILINE)
-    try:
-        value = json.loads(cleaned)
-        return value if isinstance(value, dict) else None
-    except json.JSONDecodeError:
-        pass
-
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        value = json.loads(cleaned[start : end + 1])
-        return value if isinstance(value, dict) else None
-    except json.JSONDecodeError:
-        return None
-
-
-def _coerce(data: dict) -> dict[str, Any]:
-    """Force every field into the type the database column expects."""
-    out: dict[str, Any] = {}
-
-    for field in _STRING_FIELDS:
-        value = data.get(field)
-        if isinstance(value, (str, int, float)) and str(value).strip():
-            out[field] = str(value).strip()
-
-    for field in _LIST_FIELDS:
-        value = data.get(field)
-        if isinstance(value, list):
-            out[field] = [str(v).strip() for v in value if str(v).strip()]
-        elif isinstance(value, str) and value.strip():
-            out[field] = [value.strip()]
-
-    value = data.get("value")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        out["value"] = float(value)
-    elif isinstance(value, str):
-        digits = re.sub(r"[^0-9.]", "", value)
-        if digits.count(".") <= 1 and digits.strip("."):
-            out["value"] = float(digits)
-
-    for field in ("health_score", "risk_score"):
-        score = data.get(field)
-        if isinstance(score, bool):
-            continue
-        if isinstance(score, (int, float)):
-            out[field] = max(0, min(100, int(score)))
-        elif isinstance(score, str) and score.strip().isdigit():
-            out[field] = max(0, min(100, int(score.strip())))
-
-    priority = data.get("priority")
-    if isinstance(priority, str) and priority.strip().title() in {"High", "Medium", "Low"}:
-        out["priority"] = priority.strip().title()
-
-    return out
+    if verified:
+        analysis.update(verified)
+        analysis["analysis_source"] = "llm"
+    return analysis
 
 
 def _rule_based(title: str, text: str) -> dict[str, Any]:
-    """
-    Deterministic analysis over the contract text.
-
-    Everything here is derived from what the document actually says: clause
-    detection drives the scores, and fields the text does not mention stay null
-    rather than being filled with plausible-looking placeholders.
-    """
     lowered = text.lower()
 
-    present, missing = [], []
+    present: list[str] = []
+    missing: list[str] = []
     for clause, keywords in _EXPECTED_CLAUSES.items():
         (present if any(k in lowered for k in keywords) else missing).append(clause)
 
@@ -265,9 +156,7 @@ def _rule_based(title: str, text: str) -> dict[str, Any]:
         "risk_score": risk,
         "missing_clauses": missing,
         "obligations": _obligations(text),
-        "payment_terms": _first(
-            text, r"((?:net\s*\d{1,3}|within\s+\d{1,3}\s+days)[^.\n]{0,120})"
-        ),
+        "payment_terms": _first(text, r"((?:net\s*\d{1,3}|within\s+\d{1,3}\s+days)[^.\n]{0,120})"),
         "parties": _parties(text),
         "auto_tags": _tags(title, lowered),
         "action_items": [f"Add a {clause} clause" for clause in missing[:5]],
@@ -279,7 +168,6 @@ def _first(text: str, pattern: str, flags: int = re.IGNORECASE) -> str | None:
     match = re.search(pattern, text, flags=flags)
     if not match:
         return None
-    # Drop a leading connector the pattern may have swept up ("and Acme Ltd").
     return re.sub(r"^(?:and|between|with|by)\s+", "", match.group(1).strip(), flags=re.I)
 
 
@@ -310,9 +198,7 @@ def _obligations(text: str) -> list[str]:
 
 def _parties(text: str) -> list[str]:
     """Named entities followed by a defined role, e.g. `Acme Corp ("Client")`."""
-    matches = re.findall(
-        r'([A-Z][A-Za-z0-9&.,\- ]{2,60}?)\s*\(\s*"?([A-Za-z ]{3,20})"?\s*\)', text
-    )
+    matches = re.findall(r'([A-Z][A-Za-z0-9&.,\- ]{2,60}?)\s*\(\s*"?([A-Za-z ]{3,20})"?\s*\)', text)
     seen, parties = set(), []
     for name, role in matches:
         entry = f"{name.strip()} ({role.strip().title()})"
